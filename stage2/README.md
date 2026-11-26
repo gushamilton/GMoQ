@@ -34,6 +34,11 @@ res <- param_gwas_from_file(
 )
 ```
 
+For a Pcodec-compressed pooled scan, pass `stage1_file = "results/chr22.stage1.pco"`
+and keep the covariance sidecars beside it. The R reader uses `gmoq-unpack` from
+the Stage 1 Python environment and removes its temporary TSV after reading it.
+Set `GMOQ_UNPACK` to the full executable path if that environment is outside R's `PATH`.
+
 For the per-SNP jackknife covariance instead, pass `cov_source = "jackknife", cov_file =
 "results/chr22.cov.gz"`. The estimates are identical; the standard errors and the Q test differ.
 [../docs/METHOD.md](../docs/METHOD.md) says when to prefer it.

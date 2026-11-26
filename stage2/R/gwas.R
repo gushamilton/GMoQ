@@ -590,6 +590,42 @@ if (se_mode == "diagonal") {
   }
 }
 
+.read_stage1_file <- function(path, ...) {
+  if (!grepl("\\.pco$", path, ignore.case = TRUE)) {
+    return(.fread_path(path, ...))
+  }
+
+  unpack <- Sys.getenv("GMOQ_UNPACK", unset = "")
+  if (!nzchar(unpack)) unpack <- "gmoq-unpack"
+  command <- Sys.which(path.expand(unpack))
+  if (!nzchar(command)) {
+    stop("Reading a .stage1.pco archive requires gmoq-unpack. Install the ",
+         "Stage 1 Python package with archive support and put gmoq-unpack on ",
+         "PATH, or set GMOQ_UNPACK to its executable path. Could not find: ",
+         unpack, call. = FALSE)
+  }
+
+  tsv <- tempfile("gmoq-stage1-", fileext = ".tsv")
+  log <- tempfile("gmoq-unpack-", fileext = ".log")
+  on.exit(unlink(c(tsv, log)), add = TRUE)
+  status <- tryCatch(
+    system2(command, args = shQuote(c(path, tsv)), stdout = log, stderr = log),
+    error = function(e) stop("Could not run gmoq-unpack for ", path, ": ",
+                             conditionMessage(e), call. = FALSE)
+  )
+  if (!identical(status, 0L)) {
+    detail <- if (file.exists(log)) utils::tail(readLines(log, warn = FALSE), 20L) else character()
+    stop("gmoq-unpack failed for ", path, " (exit status ", status, ").",
+         if (length(detail)) paste0("\n", paste(detail, collapse = "\n")) else "",
+         call. = FALSE)
+  }
+  if (!file.exists(tsv)) {
+    stop("gmoq-unpack did not create the decoded Stage 1 TSV for ", path, ".",
+         call. = FALSE)
+  }
+  .fread_path(tsv, ...)
+}
+
 .validate_cov_ids <- function(stage1_dt, cov_ids_file) {
   cov_ids_dt <- .fread_path(cov_ids_file)
   if (!("snp_id" %in% names(cov_ids_dt))) {
@@ -755,10 +791,7 @@ if (se_mode == "diagonal") {
 ## silently falling back to the per-SNP covariance.
 .infer_sigma0_file <- function(stage1_file) {
   path <- as.character(stage1_file)[1L]
-  candidate <- sub("\\.stage1\\.tsv\\.gz$", ".sigma0.tsv.gz", path)
-  if (identical(candidate, path)) {
-    candidate <- sub("\\.stage1\\.tsv$", ".sigma0.tsv.gz", path)
-  }
+  candidate <- sub("\\.stage1\\.(tsv(\\.gz)?|pco)$", ".sigma0.tsv.gz", path)
   if (identical(candidate, path)) candidate <- paste0(path, ".sigma0.tsv.gz")
   if (file.exists(candidate)) candidate else NULL
 }
@@ -811,7 +844,13 @@ if (se_mode == "diagonal") {
 #' Convenience wrapper for \code{param_gwas()} that reads Stage 1 output files
 #' directly, including covariance data for \code{se_mode = "tau_cov"}.
 #'
-#' @param stage1_file Path to Stage 1 TSV file (.stage1.tsv.gz)
+#' @param stage1_file Path to Stage 1 results: plain \code{.stage1.tsv},
+#'   gzip-compressed \code{.stage1.tsv.gz}, or a lossless \code{.stage1.pco}
+#'   archive. Archives require the Stage 1 Python package's \code{gmoq-unpack}
+#'   command on \code{PATH}; set \code{GMOQ_UNPACK} to its executable path when
+#'   it is installed in a separate Python environment. The decoder verifies a
+#'   temporary native TSV before it is read, then the temporary file is removed.
+#'   Covariance sidecars remain beside the original Stage 1 file.
 #' @param W Weight matrix (T x K)
 #' @param se_mode SE computation mode (see \code{param_gwas})
 #' @param cov_file Path to covariance file (.cov.gz) for tau_cov mode. If a
@@ -839,7 +878,8 @@ if (se_mode == "diagonal") {
 #'   lead locus may violate the pooled working-independence assumption.
 #' @param sigma0_file Path to the Stage 1 \code{.sigma0.tsv.gz} sidecar, required
 #'   when \code{cov_source = "pooled"}. If omitted, the wrapper looks for a
-#'   sibling sidecar by replacing \code{.stage1.tsv.gz} with
+#'   sibling sidecar by replacing \code{.stage1.tsv.gz}, \code{.stage1.tsv},
+#'   or \code{.stage1.pco} with
 #'   \code{.sigma0.tsv.gz}; pass this argument explicitly when the sidecar has
 #'   another name. Its \code{.sigma0.meta.json} and the scan's
 #'   \code{.cov.meta.json} must both be present: the second is what the first
@@ -926,7 +966,7 @@ param_gwas_from_file <- function(
   
   # Read Stage 1
   message("Reading Stage 1 file: ", stage1_file)
-  stage1_dt <- .fread_path(stage1_file)
+  stage1_dt <- .read_stage1_file(stage1_file)
   data.table::setDT(stage1_dt)
   stage1_n_raw <- nrow(stage1_dt)
   stage1_dt_raw <- data.table::copy(stage1_dt)
@@ -960,7 +1000,7 @@ param_gwas_from_file <- function(
       if (is.null(sigma0_file)) {
         stop("cov_source = 'pooled' requires the Stage 1 .sigma0.tsv.gz ",
              "sidecar. Pass sigma0_file explicitly or place the sidecar next ",
-             "to the .stage1.tsv.gz file; no silent jackknife fallback is used.",
+             "to the Stage 1 file; no silent jackknife fallback is used.",
              call. = FALSE)
       }
     }
@@ -1175,7 +1215,10 @@ param_gwas_from_file <- function(
 
 #' Convenience wrapper for param_gwas_multi() that reads Stage 1 and covariance
 #'
-#' @param stage1_file Path to Stage 1 results (.stage1.tsv.gz)
+#' @param stage1_file Path to Stage 1 results (\code{.stage1.tsv},
+#'   \code{.stage1.tsv.gz}, or lossless \code{.stage1.pco}); see
+#'   \code{\link{param_gwas_from_file}} for archive decoder requirements and
+#'   temporary-file handling.
 #' @param W_list List of weight matrices (each T x K).
 #' @param N Sample size used for BIC.
 #' @param se_mode One of \code{"tau_cov"} or \code{"dwls"} (or \code{"diagonal"}).
@@ -1237,7 +1280,7 @@ param_gwas_multi_from_file <- function(
   }
 
   message("Reading Stage 1 file: ", stage1_file)
-  stage1_dt <- .fread_path(stage1_file)
+  stage1_dt <- .read_stage1_file(stage1_file)
   data.table::setDT(stage1_dt)
   # Covariance payloads and their IDs are indexed against the unfiltered Stage 1
   # rows. Keep that table for validation before dropping duplicated/multiallelic
@@ -1266,7 +1309,7 @@ param_gwas_multi_from_file <- function(
       if (is.null(sigma0_file)) {
         stop("cov_source = 'pooled' requires the Stage 1 .sigma0.tsv.gz ",
              "sidecar. Pass sigma0_file explicitly or place the sidecar next ",
-             "to the .stage1.tsv.gz file; no silent jackknife fallback is used.",
+             "to the Stage 1 file; no silent jackknife fallback is used.",
              call. = FALSE)
       }
     }

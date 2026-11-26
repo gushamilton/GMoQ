@@ -83,11 +83,14 @@ def data(tmp_path_factory):
                 G=G.astype(float), C=C, y=y, L=loco)
 
 
-def _run(monkeypatch, data, out, *extra):
-    argv = ["gmoq-stage1", "--bgen", str(data["bgen"]), "--pheno", str(data["pheno"]),
+def _stage1_args(data, out, *extra):
+    return ["--bgen", str(data["bgen"]), "--pheno", str(data["pheno"]),
             "--pheno-col", "y", "--covar", str(data["covar"]), "--taus", TAU_ARG,
             "--blocks", "20", "--threads", "1", "--seed", "1", "--out", str(out), *extra]
-    monkeypatch.setattr(sys, "argv", argv)
+
+
+def _run(monkeypatch, data, out, *extra):
+    monkeypatch.setattr(sys, "argv", ["gmoq-stage1", *_stage1_args(data, out, *extra)])
     cli.main()
     with gzip.open(f"{out}.stage1.tsv.gz", "rt") as fh:
         return list(csv.DictReader(fh, delimiter="\t"))
@@ -172,6 +175,73 @@ def test_pooled_covariance_matches_direct_computation(data, monkeypatch, tmp_pat
     got_beta, se = _effects_from_z(rows, out)
     np.testing.assert_allclose(se, np.sqrt(np.diag(sigma0)[None, :] / D[:, None]), rtol=1e-8)
     assert np.all(np.abs(got_beta - beta) <= 1e-3 * se)
+
+
+def test_pcodec_pooled_scan_restores_native_table_and_sidecars(data, tmp_path):
+    pytest.importorskip("pcodec")
+    pytest.importorskip("zstandard")
+    from gmoq.archive import unpack
+
+    plain, packed = tmp_path / "native" / "scan", tmp_path / "compact" / "scan"
+    pooled = ("--cov-mode", "pooled-only", "--batch-size", "2")
+    cli.main(_stage1_args(data, plain, *pooled))
+    cli.main(_stage1_args(data, packed, *pooled, "--output-format", "pcodec"))
+    restored = tmp_path / "restored.tsv"
+    unpack(packed.with_suffix(".stage1.pco"), restored)
+    with gzip.open(plain.with_suffix(".stage1.tsv.gz"), "rb") as native:
+        assert restored.read_bytes() == native.read()
+    assert not packed.with_suffix(".stage1.tsv.gz").exists()
+    for suffix in (".sigma0.meta.json", ".cov.meta.json"):
+        assert plain.with_suffix(suffix).read_bytes() == packed.with_suffix(suffix).read_bytes()
+    with gzip.open(plain.with_suffix(".sigma0.tsv.gz"), "rb") as native, \
+         gzip.open(packed.with_suffix(".sigma0.tsv.gz"), "rb") as archived:
+        assert native.read() == archived.read()
+    for prefix, option in [(plain, "pcodec"), (packed, "gzip")]:
+        with pytest.raises(SystemExit):
+            cli.main(_stage1_args(data, prefix, *pooled, "--output-format", option))
+
+
+@pytest.mark.parametrize("cov_mode", ["full", "pooled"])
+def test_pcodec_requires_pooled_only_without_changing_estimator(tmp_path, cov_mode, capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["--bgen", "unused", "--pheno", "unused", "--pheno-col", "y",
+                  "--out", str(tmp_path / "scan"), "--cov-mode", cov_mode,
+                  "--output-format", "pcodec"])
+    assert "--output-format pcodec requires --cov-mode pooled-only" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_pcodec_preserves_existing_scan_if_sidecar_write_fails(data, tmp_path, monkeypatch):
+    pytest.importorskip("pcodec")
+    pytest.importorskip("zstandard")
+    out = tmp_path / "scan"
+    args = _stage1_args(data, out, "--cov-mode", "pooled-only", "--output-format", "pcodec")
+    cli.main(args)
+    def prior_files():
+        return {p.name: (p.stat().st_ino, p.read_bytes()) for p in tmp_path.iterdir()}
+    before = prior_files()
+
+    def fail(*args):
+        raise OSError("test write failure")
+    monkeypatch.setattr(cli, "write_cov_meta", fail)
+    with pytest.raises(OSError, match="test write failure"):
+        cli.main(args)
+    assert prior_files() == before
+
+
+def test_pcodec_publish_restores_sidecars_if_table_cannot_be_installed(tmp_path):
+    stage = tmp_path / "staging"
+    stage.mkdir()
+    (tmp_path / "scan.sigma0.meta.json").write_text("previous sidecar")
+    (tmp_path / "scan.stage1.pco").mkdir()
+    (stage / "scan.sigma0.meta.json").write_text("new sidecar")
+    (stage / "scan.cov.meta.json").write_text("new metadata")
+    (stage / "scan.stage1.pco").write_bytes(b"new archive")
+    with pytest.raises(OSError, match="Cannot replace non-file"):
+        cli._publish_pcodec_outputs(stage, tmp_path)
+    assert (tmp_path / "scan.sigma0.meta.json").read_text() == "previous sidecar"
+    assert not (tmp_path / "scan.cov.meta.json").exists()
+    assert (tmp_path / "scan.stage1.pco").is_dir()
 
 
 def test_pooled_covariance_reproduces_the_hc0_sandwich():

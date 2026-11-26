@@ -30,7 +30,13 @@ param_gwas_from_file(
 )
 }
 \arguments{
-\item{stage1_file}{Path to Stage 1 TSV file (.stage1.tsv.gz)}
+\item{stage1_file}{Path to Stage 1 results: plain \code{.stage1.tsv},
+gzip-compressed \code{.stage1.tsv.gz}, or a lossless \code{.stage1.pco}
+archive. Archives require the Stage 1 Python package's \code{gmoq-unpack}
+command on \code{PATH}; set \code{GMOQ_UNPACK} to its executable path when
+it is installed in a separate Python environment. The decoder verifies a
+temporary native TSV before it is read, then the temporary file is removed.
+Covariance sidecars remain beside the original Stage 1 file.}
 
 \item{W}{Weight matrix (T x K)}
 
@@ -55,7 +61,8 @@ lead locus may violate the pooled working-independence assumption.}
 
 \item{sigma0_file}{Path to the Stage 1 \code{.sigma0.tsv.gz} sidecar, required
 when \code{cov_source = "pooled"}. If omitted, the wrapper looks for a
-sibling sidecar by replacing \code{.stage1.tsv.gz} with
+sibling sidecar by replacing \code{.stage1.tsv.gz}, \code{.stage1.tsv},
+or \code{.stage1.pco} with
 \code{.sigma0.tsv.gz}; pass this argument explicitly when the sidecar has
 another name. Its \code{.sigma0.meta.json} and the scan's
 \code{.cov.meta.json} must both be present: the second is what the first
