@@ -1,0 +1,149 @@
+---
+title: "Hurdle model"
+slug: "hurdle"
+basepath: ".."
+recipe: true
+order: 4
+family: "Boundaries"
+example: "Structural-zero simulation"
+summary: "Separate the chance of a positive measurement from its size among those exposed."
+keywords: "two-part point mass structural zero exposure positivity"
+---
+
+## The statistical model
+
+Some outcomes have many genuine zeros. Consider the amount of coffee people drink in a day. A person who drinks none contributes a zero. Among coffee drinkers, amounts vary continuously and a few people drink much more than the median. A histogram of the whole population will have a spike at zero and a spread of positive values.
+
+A **hurdle model** describes this distribution in two steps. First, what fraction of people have any coffee? Second, how much do those people drink? Call the probability of a positive amount $p$. For this example, the logarithm of a positive amount has mean $m$ and standard deviation $s$. On the original scale its median is $e^m$. The illustration sets $p=0.70$, $m=0$ and $s=0.55$, giving 30% zeros and a median of one unit among positive observations.
+
+**Which model fits the recording process?** Check what the questionnaire or instrument records. If zero means no consumption, the hurdle has a direct interpretation. If the instrument reports everything below a detection limit at one value, the same-looking spike can contain a range of actual concentrations. Use the [Tobit recipe](tobit.html) for that case.
+
+## Place the quantiles
+
+Define $p_0=1-p$. Every population percentile up to $p_0$ is exactly zero. For $\tau>p_0$, its rank within the positive component is $u=(\tau-p_0)/p$ and its value is the positive distribution’s $u$ quantile. With 30% zeros the **65th population percentile is the median among positives**. The positive sample alone would place its median at the 50th percentile.
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/hurdle-distribution.svg" alt="Simulated hurdle phenotype, 24,000 observations. The model assigns 30% probability to zero and a log-normal distribution to positive measurements (log-location 0, log-SD 0.55). Each dot marks one of the 45 requested percentiles, including the 13 that coincide at zero." loading="lazy"><figcaption>Simulated hurdle phenotype, 24,000 observations. The model assigns 30% probability to zero and a log-normal distribution to positive measurements (log-location 0, log-SD 0.55). Each dot marks one of the 45 requested percentiles, including the 13 that coincide at zero.</figcaption></figure>
+```
+
+Keep zeros in the Stage 1 sample. Use levels inside the continuous positive range for Stage 2, leaving some distance from the jump where the density estimator can be distorted. The level at the jump lacks a regular quantile derivative. The repeated zeros do not supply a series of independent measurements of positivity.
+
+## Read the genetic profiles
+
+Now ask where a genetic association enters this model. An allele might change the chance of any exposure, or it might change the amount among those exposed. For dosage $G$, write $\operatorname{logit}p(G)=\eta+\gamma G$ and $\log(Y)\mid Y>0,G\sim N(m+\delta G,s^2)$. Then $e^\gamma$ gives the per-allele odds ratio for any exposure, and $e^\delta$ gives the per-allele ratio of medians among exposed people.
+
+Holding the positive amounts fixed, an allele that increases the probability of exposure moves a given population percentile higher within the positive component. Its quantile derivative is $p_0(1-u)/f_+(Q)$ per unit of log odds, where $f_+$ is the conditional positive density. Increasing the positive log median moves each positive quantile in proportion to its level, with derivative $Q$. These are two possible directions for SNP effects.
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/hurdle-profiles.svg" alt="Analytic Stage 2 weight columns for the simulated hurdle model. Each line gives the local change in a positive quantile per unit change in one parameter, holding the other fixed. The shaded quantiles lie in the zero mass and are omitted from the continuous projection." loading="lazy"><figcaption>Analytic Stage 2 weight columns for the simulated hurdle model. Each line gives the local change in a positive quantile per unit change in one parameter, holding the other fixed. The shaded quantiles lie in the zero mass and are omitted from the continuous projection.</figcaption></figure>
+```
+
+Whiten the interior slopes using their matched covariance before comparing independent lead variants. At most two signal PCs are expected in the local two-parameter model. Two require variants with different relative effects on exposure and amount, distinguishable profiles on the chosen grid and sufficient precision. The PCs can be mixtures of both directions. This recipe has no empirical hurdle PC count in the paper.
+
+## Fit Stage 2
+
+The paper provides no fitted structural-zero phenotype. The following summary-level simulation uses its **released JCV quantile grid and median residual genotype sum of squares** to choose realistic grid spacing and precision. The zero fraction, positive distribution and genetic effects are simulated. Run from the root of `gmoq-paper-code`.
+
+```r
+library(data.table)
+quantiles <- fread("results/01_data/baseline_quantiles/baseline_quantiles.csv")
+sets <- fread("results/01_data/lead_profiles/lead_profile_sets.csv")
+grid <- sort(quantiles[trait == "jcv_vp1_log_all", tau])
+d <- sets[lead_set == "jcv_vp1_log_all_A_regenie", median_d_resid]
+
+p0 <- .30
+tau <- grid[grid >= .35]   # leave a margin above the 30% jump for this example
+cat(sprintf("%d levels: %d at zero, %d near the jump, %d retained (%.3f to %.3f)\n",
+            length(grid), sum(grid <= p0), sum(grid > p0 & grid < .35),
+            length(tau), min(tau), max(tau)))
+```
+
+```text
+45 levels: 13 at zero, 3 near the jump, 29 retained (0.369 to 0.980)
+```
+
+All 13 levels in the spike refer to the same phenotype value. The next three are positive but near the jump. Here we keep the 29 interior levels for the continuous fit and retain everyone in the population when defining their ranks. In a new cohort, calculate the observed zero fraction and identify the tied levels again. The 0.35 cutoff is specific to this illustration.
+
+The two columns below describe how those 29 quantiles move when positivity or the median positive amount changes. Check that the columns give two distinct directions on the retained grid.
+
+```r
+p <- 1 - p0
+u <- (tau - p0) / p
+q <- qlnorm(u, meanlog = 0, sdlog = .55)
+f_positive <- dlnorm(q, meanlog = 0, sdlog = .55)
+f <- p * f_positive
+
+W <- cbind(
+  log_odds_positive = p0 * (1 - u) / f_positive,
+  positive_log_median = q
+)
+cat(sprintf("%d quantiles, %d parameter columns, rank %d\n",
+            nrow(W), ncol(W), qr(W)$rank))
+```
+
+```text
+29 quantiles, 2 parameter columns, rank 2
+```
+
+Rank two permits a two-parameter fit. At rank one the grid carries only a single distinguishable combination of these effects. In that case, inspect the columns and the retained levels before trying to interpret separate estimates. Full rank still leaves the question of precision, which the standard errors below address.
+
+Generate one hypothetical SNP profile with log-odds effect 0.08 and log-median effect 0.02. The working sampling covariance comes from the shared quantile indicators in this simulated, covariate-free model. For two levels their indicator covariance is the smaller probability minus the product of the probabilities. Dividing by the two local densities and by the genotype information puts it on the SNP-effect scale.
+
+```r
+indicator_cov <- outer(tau, tau, pmin) - tcrossprod(tau)
+V <- indicator_cov / outer(f, f) / d
+
+set.seed(27)
+truth <- c(log_odds_positive = .08, positive_log_median = .02)
+error <- t(chol(V)) %*% rnorm(length(tau))
+b <- drop(W %*% truth + error)
+```
+
+Apply G-MoQ’s ordinary least-squares projection and propagate the full SNP covariance through it. Compare the fitted effects with the two known values. Individual estimates vary with the simulated sampling error.
+
+```r
+A <- solve(crossprod(W), t(W))
+estimate <- drop(A %*% b)
+se <- sqrt(diag(A %*% V %*% t(A)))
+results <- cbind(truth, estimate, se, lower = estimate - 1.96 * se,
+                 upper = estimate + 1.96 * se)
+print(round(results, 3))
+```
+
+```text
+                    truth estimate    se  lower upper
+log_odds_positive    0.08    0.236 0.065  0.110 0.363
+positive_log_median  0.02   -0.010 0.018 -0.046 0.025
+```
+
+Read across each row. In this simulated draw, the allele is associated with higher odds of exposure. The estimated odds ratio is $e^{0.236}=1.27$, and the log-odds interval excludes zero. The second interval spans zero, so the data give little evidence about the direction of the change in positive amounts. The simulated truth for that change is +0.02. The positivity estimate also overshoots its known truth of 0.08, even beyond the nominal interval in this draw. Checking coverage requires repeated draws.
+
+For an observed phenotype, let `y` be the zero-inclusive vector for the people Stage 1 analysed, and let `tau` be the interior grid actually used. Estimate the positive distribution on these same people and check its fit. Use the **unconditional Stage 1 density** for the membership column. The log-median column retains the model derivative $Q$. The following file call assumes Stage 1 used precisely this grid. With full-grid summaries, select the same interior entries of `b` and both axes of `V` before the projection above.
+
+```r
+p <- mean(y > 0)
+positive_log <- log(y[y > 0])
+m <- mean(positive_log)
+s <- sqrt(mean((positive_log - m)^2))
+q <- as.numeric(quantile(y, probs = tau, type = 8))
+stopifnot(all(q > 0))
+f_rif <- gmoq::stage1_kde_density(y, q)  # default Stage 1 density method
+upper_tail <- plnorm(q, meanlog = m, sdlog = s, lower.tail = FALSE)
+W_obs <- cbind(
+  log_odds_positive = p * (1 - p) * upper_tail / f_rif,
+  positive_log_median = q
+)
+
+gmoq::param_gwas_from_file(
+  stage1_file = "hurdle_interior.stage1.tsv.gz",
+  sigma0_file = "hurdle_interior.sigma0.tsv.gz",
+  W = W_obs,
+  tau_cov_estimator = "ols"
+)
+```
+
+## Sources
+
+- [Stage 1 quantile grid used for the example](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/01_data/baseline_quantiles/baseline_quantiles.csv)
+- [Released JCV lead-set precision summary](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/01_data/lead_profiles/lead_profile_sets.csv)
+- [G-MoQ custom-weight OLS implementation](https://github.com/gushamilton/GMoQ/blob/166635d49527e27f8a714247d551c17093e02a55/stage2/R/gwas.R)

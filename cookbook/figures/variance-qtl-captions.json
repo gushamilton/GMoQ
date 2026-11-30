@@ -1,0 +1,4 @@
+{
+  "distribution": "Simulated pooled phenotype for 20,000 people with effect-allele frequency 0.30. The variance increases by 0.30 per allele, using the coefficient from the package’s chromosome 22 example. Curves show the genotype-specific densities for zero and two copies. The 45 ticks are pooled sample quantiles.",
+  "profiles": "Model-predicted slopes on a normal baseline with unit variance. A mean effect of +0.25 shifts each quantile equally. A variance effect of +0.30 opens the tails in opposite directions. These are first-order Stage 2 profiles evaluated on the 45-quantile grid."
+}

@@ -1,0 +1,12 @@
+# Reproducible outputs, including when the source ZIP is used on its own.
+dist/
+_site/
+.quarto/
+_includes/
+assets/catalog.js
+__pycache__/
+*.pyc
+*.quarto_ipynb
+
+/.quarto/
+**/*.quarto_ipynb

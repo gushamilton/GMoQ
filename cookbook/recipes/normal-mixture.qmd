@@ -1,0 +1,161 @@
+---
+title: "Mixture distributions"
+slug: "normal-mixture"
+basepath: ".."
+recipe: true
+order: 1
+family: "Mixtures"
+example: "Testosterone"
+summary: "Distinguish an allele that shifts one group’s measurements from an allele associated with group membership."
+keywords: "mixture distributions female male two-component Gaussian normal skew-normal sex membership testosterone 1000 Genomes"
+---
+
+## The statistical model
+
+Some outcomes have two peaks when measured across a population. Testosterone is a familiar example. Average concentrations differ substantially between adult women and men. In the paper’s 399,710 UK Biobank participants, pooling their log-testosterone measurements produced a lower peak containing mostly women and an upper peak containing mostly men.
+
+A **mixture distribution** describes a population made up of groups whose measurements follow different distributions. Imagine drawing one participant at random. Their group determines the distribution from which their testosterone level is drawn. How common each group is, and how much its measurements vary, together determine the pooled distribution. Groups that overlap can produce a single peak, even when both groups are present.
+
+For two groups, let $p$ be the proportion in the lower group and let $F_1(y)$ and $F_2(y)$ be the fractions in each group whose measurement is at or below $y$. The fraction below that value in the whole population is
+
+$$F(y)=pF_1(y)+(1-p)F_2(y).$$
+
+For more groups, multiply each component’s distribution by its proportion and add. The choice of component distribution is a separate modelling decision. **Normal components** are a simple example. Each has a mean and a standard deviation, and its two tails are symmetric. **Skew-normal components** also have a shape parameter, so one tail can extend farther than the other. The paper uses two skew-normal components for log testosterone. The package’s chromosome 22 simulation uses two normal components with known genetic effects.
+
+Both examples below ask the same genetic question. Does an allele shift measurements within one component, or change the proportions of people in the two components? Choosing the component family changes how much weight each percentile receives when estimating those effects.
+
+## Place the quantiles
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/normal-mixture-distribution.svg" alt="Observed UK Biobank distribution of log testosterone in 399,710 participants. Ticks mark the 45 pooled quantiles. Dots show the Stage 1 kernel density at each quantile. Only finite histogram bins are displayed." loading="lazy"><figcaption>Observed UK Biobank distribution of log testosterone in 399,710 participants. Ticks mark the 45 pooled quantiles. Dots show the Stage 1 kernel density at each quantile. Only finite histogram bins are displayed.</figcaption></figure>
+```
+
+Place each cut at a percentile of the **pooled** phenotype. The lower quantiles lie mostly within the lower peak and the upper quantiles mostly within the upper peak. The median falls in the thinly populated gap in this sample. Shifting a little probability from one group to the other can therefore move the median a long way, even when the two group means stay fixed.
+
+## Read the genetic profiles
+
+Now consider an allele carried by some participants. Does it change testosterone within the lower group, within the upper group, or the odds that a sampled person belongs to one group? G-MoQ estimates a separate coefficient for each possibility. With component spreads and shapes held fixed, $\beta_1$ and $\beta_2$ shift the two component locations (and therefore their means) and $\gamma$ changes the log-odds of **lower** membership. Report $-\gamma$ for upper membership. A membership association here describes the composition of the analysed sample and could reflect differential participation.
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/normal-mixture-profiles.svg" alt="Dots are the observed per-allele Stage 1 estimates. Lines are Stage 2 fits from the paper’s hybrid-weighted skew-normal mixture. The location effect is concentrated in the lower component for rs11166576 and in the upper component for rs7097461. The tall median spike reflects the fitted membership contribution in the low-density gap." loading="lazy"><figcaption>Dots are the observed per-allele Stage 1 estimates. Lines are Stage 2 fits from the paper’s hybrid-weighted skew-normal mixture. The location effect is concentrated in the lower component for rs11166576 and in the upper component for rs7097461. The tall median spike reflects the fitted membership contribution in the low-density gap.</figcaption></figure>
+```
+
+The G allele at **rs11166576** chiefly lowers testosterone in the lower component. The fitted changes in log testosterone were −0.0298 in the lower component and +0.0001 in the upper. The G allele at **rs7097461** chiefly moves the upper component (−0.0153 versus −0.0008 in the lower). Across 1.20 million variants, the lower- and upper-component estimates correlated 0.963 and 0.927 with the female and male reference GWAS, respectively.
+
+Across independent leads the model allows **up to three genetic directions**. Moving both means equally produces a flat shift. Moving them differently produces a contrast between low and high quantiles. Changing the group proportions adds a profile concentrated near their transition. The number of supported PCs depends on how independently and strongly these effects vary across loci. An orthogonal PC can combine several of these patterns. [G-MoQ 101](../methods.html#use-pca-to-choose-a-model) shows how to test the number of detectable directions before attaching an interpretation to them.
+
+## Fit Stage 2
+
+### Two normal components with known genetic effects
+
+The package’s public chromosome 22 example simulates the phenotype on 1000 Genomes genotypes. Its lower component has mean 0 and SD 1, its upper component has mean 4 and SD 1, and its five causal SNPs alter lower-component membership. This chunk starts after the example's Stage 1 and uses its default output directory. Read the realised lower-component proportion and the grid actually analysed.
+
+```r
+library(data.table)
+library(gmoq)
+
+work <- path.expand("~/gmoq_1kg_example/work")
+prefix <- file.path(work, "s1_mixture")
+meta <- jsonlite::fromJSON(paste0(prefix, ".sigma0.meta.json"))
+taus <- as.numeric(meta$taus)
+y <- fread(file.path(work, "pheno.txt"))$mixture
+q <- as.numeric(quantile(y, taus, type = 8))
+p_lower <- as.numeric(sub("p1=", "", readLines(file.path(work, "mixture_baseline.txt"))))
+```
+
+Build one row of the design matrix per quantile. The two location columns are the probabilities of component membership at that phenotype value and sum to one. The hybrid design divides the membership derivative by the Stage 1 kernel density. This matters in a nearly empty gap, where a fitted mixture can reproduce the cumulative distribution while missing the local density.
+
+```r
+W <- make_weights_normal_mixture(
+  taus, q, p1 = p_lower,
+  mu1 = 0, sd1 = 1, mu2 = 4, sd2 = 1,
+  include_membership = TRUE, density = "hybrid",
+  stage1_density = stage1_kde_density(y, q)
+)
+c(quantiles = nrow(W), parameters = ncol(W), rank = qr(W)$rank)
+```
+
+```text
+  quantiles parameters       rank
+         45          3          3
+```
+
+A rank of three means that the analysed grid distinguishes all three model columns algebraically. Proceed to estimate them jointly. If the rank is smaller, inspect the component separation and quantile coverage before trying to report separate effects. Even with full rank, heavy overlap can leave the coefficients imprecise. Their standard errors reveal how much information the fit actually contains.
+
+```r
+fit <- param_gwas_from_file(
+  stage1_file = paste0(prefix, ".stage1.tsv.gz"), W = W,
+  sigma0_file = paste0(prefix, ".sigma0.tsv.gz"),
+  se_mode = "tau_cov", cov_source = "pooled", tau_cov_estimator = "ols"
+)
+truth <- fread(file.path(work, "truth.tsv"))[model == "mixture"]
+causal <- as.data.table(fit)[snp_id %in% truth$snp_id]
+round(sort(causal$gamma), 2)
+```
+
+The package’s seed-2026 reference run gives these five estimates, sorted for comparison.
+
+```text
+[1] 0.38 0.42 0.43 0.45 0.56
+```
+
+The simulated lower-membership effect is +0.50 log-odds per allele, with a typical SE near 0.07. All five estimates point towards increased lower membership. If the signs reverse throughout a replication, check which component your code calls “first” and which allele Stage 1 reports. Use the fitted `gamma_se`, `beta_1_se` and `beta_2_se` columns to assess precision.
+
+For a measured trait whose components look approximately symmetric, estimate both normal distributions before building the weights. For example, `mixtools::normalmixEM(y, k = 2)` returns component weights, means and SDs. Order the components by mean and pass their fitted values to `make_weights_normal_mixture()`. Check the implied density against the observed histogram around both peaks and in the gap.
+
+### Two skew-normal components for measured testosterone
+
+The testosterone analysis estimates two skew-normal distributions from the measured phenotype. For this family, use the released skew-normal weight matrix. If you fit a different continuous component family, rebuild the weights by differentiating its pooled quantiles with respect to the parameters you want to test. The same Stage 2 projection then applies.
+
+In an R session at the paper repository root, inspect the density in the gap before choosing the weights. For the median, compare the density implied by the fitted mixture with the kernel density Stage 1 used when estimating the SNP effects.
+
+```r
+library(data.table)
+density_table <- fread("results/02_mixtures/stage2_mixtures/weight_density.csv")
+median_row <- density_table[fit == "testosterone" & tau == 0.5]
+round(c(stage1 = median_row$f_kde, fitted = median_row$f_model,
+        fitted_over_stage1 = median_row$ratio_model_over_kde), 4)
+```
+
+```text
+            stage1             fitted fitted_over_stage1
+            0.0151             0.0069             0.4575
+```
+
+At the median the model assigns less than half the density used in Stage 1. Dividing the membership derivative by this smaller number would magnify its predicted effect in the gap. Use the hybrid design to keep the membership calculation on the same scale as the Stage 1 slopes. The two location columns still use the fitted density so their component shares sum to one.
+
+Read the released chromosome 1 hybrid weights for the skew-normal model and project the 45 observed rs11166576 slopes onto the three columns. The published standard errors let you assess each estimate.
+
+```r
+weights <- fread("results/02_mixtures/stage2_mixtures/weight_matrices.csv")
+one_design <- weights[fit == "testosterone" & weight_design == "hybrid"]
+wide <- dcast(one_design, tau ~ param, value.var = "W_chr01")[order(tau)]
+W <- as.matrix(wide[, .(gamma, beta_left, beta_right)])
+
+profiles <- fread("results/03_testosterone/recovery/exemplar_profiles.csv")
+one_lead <- profiles[weight_design == "hybrid" & arm == "testosterone" &
+                     snp_id == "rs11166576"][order(tau)]
+stopifnot(identical(wide$tau, one_lead$tau))
+estimate <- drop(qr.solve(W, one_lead$beta_stage1))
+ref <- fread("results/03_testosterone/recovery/exemplar_estimates.csv")
+ref <- ref[weight_design == "hybrid" & arm == "testosterone" & snp_id == "rs11166576"]
+se <- c(ref$gamma_se, ref$beta_left_se, ref$beta_right_se)
+round(cbind(estimate, se), 5)
+```
+
+```text
+           estimate      se
+gamma      -0.01542 0.00480
+beta_left  -0.02983 0.00164
+beta_right  0.00011 0.00108
+```
+
+The lower-group location shifts down by about 18 standard errors. The upper-group location estimate is only a tenth of its SE, so the data give little evidence for an upper-group shift at this SNP. The negative membership coefficient also contributes to the median spike. It describes lower odds of being in the lower component per G allele. Comparing the separate location coefficients with the sex-stratified GWAS is the next check on the subgroup interpretation.
+
+## Sources
+
+- [G-MoQ normal-mixture simulation and expected results](https://github.com/gushamilton/GMoQ/tree/166635d49527e27f8a714247d551c17093e02a55/docs/examples/1kg_chr22)
+- [G-MoQ normal-mixture weights and membership convention](https://github.com/gushamilton/GMoQ/blob/166635d49527e27f8a714247d551c17093e02a55/stage2/man/make_weights_normal_mixture.Rd)
+- [Released chromosome 1 weights for the empirical projection](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/02_mixtures/stage2_mixtures/weight_matrices.csv)
+- [Paper's skew-normal fits and hybrid weight construction](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/analysis/02_mixtures/01_fit_mixtures.R)
+- [Testosterone histograms, profiles, reference comparisons and fitted estimates](https://github.com/gushamilton/gmoq-paper-code/tree/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/03_testosterone/recovery)

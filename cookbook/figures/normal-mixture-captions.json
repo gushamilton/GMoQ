@@ -1,0 +1,4 @@
+{
+  "distribution": "Observed UK Biobank distribution of log testosterone in 399,710 participants. Ticks mark the 45 pooled quantiles. Dots show the Stage 1 kernel density at each quantile. Only finite histogram bins are displayed.",
+  "profiles": "Dots are the observed per-allele Stage 1 estimates. Lines are Stage 2 fits from the paper’s hybrid-weighted skew-normal mixture. The location effect is concentrated in the lower component for rs11166576 and in the upper component for rs7097461. The tall median spike reflects the fitted membership contribution in the low-density gap."
+}

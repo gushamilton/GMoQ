@@ -1,0 +1,127 @@
+---
+title: "Tobit censoring"
+slug: "tobit"
+basepath: ".."
+recipe: true
+order: 5
+family: "Boundaries"
+example: "Female testosterone"
+summary: "Recover a latent concentration shift when an assay has a fixed detection limit."
+keywords: "censored left right LOD Tobit floor testosterone"
+---
+
+## The statistical model
+
+Some measurements have a lower limit. Imagine a laboratory assay that can distinguish concentrations above 0.35 nmol/L but reports every lower concentration as “below 0.35”. Two people with actual concentrations of 0.10 and 0.30 would receive the same report. If both results are stored at 0.35, a histogram shows a spike there even when the underlying concentration varies smoothly.
+
+This is **left censoring**. We know which side of the limit each of those values lies on. A **Tobit model** uses that information by specifying a distribution for the unobserved concentration. On the log scale, let $Y^*=\mu+\sigma Z$, where $Z$ is standard normal. The recorded value is $Y=\max(L,Y^*)$, with $L=\log(0.35)$ in this example. A reading at the floor contributes the probability of falling below it. A reading above it contributes information about the actual concentration.
+
+Female testosterone in UK Biobank illustrates the problem. The study counted 37,037 women below the assay limit alongside 199,546 women with measurable testosterone. For a new trait, use the assay documentation and any below-limit flag to establish what a boundary reading means. If an observed zero instead records a genuine absence, the [hurdle model](hurdle.html) describes how often that event occurs.
+
+## Place the quantiles
+
+Take quantiles of **all participants**, including those whose assays hit the floor. If a fraction $p_L$ is censored, quantiles at or below $p_L$ coincide with $L$. Above the floor, $Q_Y(\tau)=Q_{Y^*}(\tau)$. In the female testosterone sample, 15.7% were censored, putting the 10th percentile at the floor and the 25th percentile inside the measurable range. Removing the censored women before defining percentiles would turn the 25th percentile into a different population quantity.
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/tobit-distribution.svg" alt="Simulated measurements from 24,000 people. A log-normal latent distribution was calibrated so that 15.7% fall below 0.35 nmol/L, matching the female testosterone assay example. The curve shows the recorded values, with 7 requested quantiles at the floor." loading="lazy"><figcaption>Simulated measurements from 24,000 people. A log-normal latent distribution was calibrated so that 15.7% fall below 0.35 nmol/L, matching the female testosterone assay example. The curve shows the recorded values, with 7 requested quantiles at the floor.</figcaption></figure>
+```
+
+Use the reported counts to see which levels in the paper’s standard 45-quantile grid fall inside the spike. This calculation uses the observed proportion censored and the published grid. It can be run without individual measurements.
+
+```r
+p_floor <- 37037 / (37037 + 199546)
+grid <- round(seq(.02, .98, length.out = 45), 3)
+interior <- grid[grid > p_floor]
+cat(sprintf("Censored: %.2f%%; grid levels at floor: %d of %d; interior: %d\n",
+            100 * p_floor, sum(grid <= p_floor), length(grid), length(interior)))
+cat(sprintf("Last level at floor: %.3f; first interior level: %.3f\n",
+            max(grid[grid <= p_floor]), min(interior)))
+```
+
+```text
+Censored: 15.65%; grid levels at floor: 7 of 45; interior: 38
+Last level at floor: 0.151; first interior level: 0.173
+```
+
+The lowest seven levels all measure the floor. Use the 38 interior levels as candidates. The first lies close to the spike, where smoothing the density can affect the Stage 1 slope. Check how the estimate changes when the closest levels are removed. For your own data, also confirm the retained empirical quantiles sit strictly above the limit. If an assay has an upper limit too, remove the levels tied there and subset both axes of the covariance matrix to the same interior grid.
+
+## Read the genetic profiles
+
+A variant can change the **underlying** concentration even when some of the affected measurements fall below the assay limit. Add allele dosage to the latent model as $Y^*=\mu+\beta G+\sigma Z$. An effect $\beta$ on location moves every latent log-concentration quantile by the same amount. Each uncensored population quantile preserves that shift, giving G-MoQ a way to estimate $\beta$.
+
+Across loci with different sizes of this shift, the profiles have one common direction on the interior grid. For a normal latent phenotype an independent effect on $\sigma$ adds a direction proportional to $\Phi^{-1}(\tau)$. A second detectable PC would motivate testing such an extension. The paper evaluated female testosterone against per-variant Tobit estimates and did not report a PCA count for this censored female-only analysis.
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/tobit-profiles.svg" alt="Top, analytic location and SD derivatives on the log scale for a Gaussian latent log-trait, shown only at interior quantiles. Bottom, signed published estimates for 97 UK Biobank female lead variants. The dotted line marks equality with exact Tobit maximum likelihood. The origin-constrained slope is 0.992 for censored G-MoQ and 0.578 after dropping censored observations (Extended Data Fig. 1)." loading="lazy"><figcaption>Top, analytic location and SD derivatives on the log scale for a Gaussian latent log-trait, shown only at interior quantiles. Bottom, signed published estimates for 97 UK Biobank female lead variants. The dotted line marks equality with exact Tobit maximum likelihood. The origin-constrained slope is 0.992 for censored G-MoQ and 0.578 after dropping censored observations (Extended Data Fig. 1).</figcaption></figure>
+```
+
+The lower panel compares G-MoQ estimates with an individual-level benchmark for the same variants. The code below reads the released estimates and checks whether both approaches give effects of the same magnitude.
+
+## Fit Stage 2
+
+For a new censored scan, put below-limit observations at the assay floor before running Stage 1 on the full intended sample. The example below assumes the scan used the nine interior levels shown here, in this order, via `--taus 0.22,0.30,0.40,0.50,0.60,0.70,0.80,0.90,0.95`. This is an illustrative grid for 15.7% censoring. The two local input files and their metadata sidecars come from that same scan.
+
+```r
+library(gmoq)
+
+tau <- c(.22, .30, .40, .50, .60, .70, .80, .90, .95)
+W <- cbind(latent_shift = rep(1, length(tau)))
+
+fit <- param_gwas_from_file(
+  stage1_file = "female_censored.stage1.tsv.gz",
+  sigma0_file = "female_censored.sigma0.tsv.gz",
+  W = W,
+  tau_cov_estimator = "ols"
+)
+stopifnot(all(c("snp_id", "latent_shift", "latent_shift_se") %in% names(fit)))
+```
+
+With an existing full-grid scan, the same Stage 2 calculation for one SNP takes just three lines. Here `q` contains the baseline quantiles of the floor-coded **log** phenotype, `b` the SNP’s Stage 1 slope vector in the same order, and `V` its matched chromosome covariance divided by `d_resid`. The standard error includes all correlations among retained quantiles.
+
+```r
+inside <- q > log(0.35)
+beta <- mean(b[inside])
+se <- sqrt(sum(V[inside, inside, drop = FALSE])) / sum(inside)
+```
+
+**Read one real result.** The paper repository releases the fitted per-variant comparison. The censored female-only Stage 1 profiles are separate analysis inputs. From the root of `gmoq-paper-code`, inspect a female testosterone lead on chromosome 2. The column `b_f_cens_ols` is the published counterpart to the `latent_shift` coefficient above.
+
+```r
+library(data.table)
+path <- file.path("results", "03_testosterone", "censoring_tobit",
+                  "testo_tobit_gmoq_results.csv")
+leads <- fread(path)[is_fem == TRUE]
+
+lead <- leads[snp_id == "rs590097"]
+with(lead, cat(sprintf("%s  G-MoQ %.4f (SE %.4f)  exact Tobit %.4f (SE %.4f)\n",
+                       snp_id, b_f_cens_ols, se_f_cens_ols, b_tobit, se_tobit)))
+```
+
+```text
+rs590097  G-MoQ -0.0406 (SE 0.0020)  exact Tobit -0.0416 (SE 0.0020)
+```
+
+For this allele, the G-MoQ estimate corresponds to about 4% lower latent concentration per copy under the common log-shift model. Both approaches agree on the sign and magnitude. To find out whether this agreement generalises across the 97 female leads, calculate a slope through the origin and a correlation using their signed estimates.
+
+```r
+bench <- leads[, .(
+  n = .N,
+  slope_censored = sum(b_tobit * b_f_cens_ols) / sum(b_tobit^2),
+  r_censored = cor(b_tobit, b_f_cens_ols),
+  slope_dropped = sum(b_tobit * b_f_drop) / sum(b_tobit^2)
+)]
+with(bench, cat(sprintf("%d leads  censored slope %.3f  correlation %.4f  dropped slope %.3f\n",
+                        n, slope_censored, r_censored, slope_dropped)))
+```
+
+```text
+97 leads  censored slope 0.992  correlation 0.9996  dropped slope 0.578
+```
+
+A slope of one would indicate agreement in magnitude. The censored fit meets that benchmark closely. The correlation near one shows that the signed effects also track one another across loci. Dropping the below-limit women gives a slope of only 0.578, consistent with attenuation in the selected sample. For another assay, a visibly sloping or curved profile across the uncensored quantiles would prompt a check of the constant-shift assumption before reporting a single latent effect.
+
+## Sources
+
+- [Female testosterone lead estimates in the paper repository](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/03_testosterone/censoring_tobit/testo_tobit_gmoq_results.csv)
+- [Extended Data Figure 1 and simulation benchmark](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/figures/fig_ext1_censoring_tobit.R)
+- [Stage 2 file interface and pooled covariance](https://github.com/gushamilton/GMoQ/blob/166635d49527e27f8a714247d551c17093e02a55/stage2/man/param_gwas_from_file.Rd)

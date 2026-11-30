@@ -25,3 +25,16 @@ and one-off diagnostics belong elsewhere.
 - **Data.** Never commit individual-level data (genotypes, phenotypes, sample identifiers) or
   results computed on access-controlled cohorts. Examples and tests use simulated data or public
   1000 Genomes genotypes.
+
+## Cookbook and GitHub Pages
+
+- The repository's Pages site is the cookbook. Its authoritative source is `cookbook/`;
+  see `cookbook/README.md` and `cookbook/AGENTS.md` before editing it. Keep existing `docs/`
+  documentation in place.
+- Edit `.qmd` files, source assets, templates and scripts. Never commit or manually deploy
+  `cookbook/dist/`, `_site/`, `.quarto/`, generated includes, the search catalogue or rendered
+  HTML pages. HTML is a disposable build product: direct edits are overwritten at the next
+  render, cannot be reproduced from the source, and obscure substantive changes in review.
+- GitHub Actions renders the source and deploys its artifact. Validate cookbook changes with
+  the cookbook checks; a copy/layout edit does not require rerunning scientific analyses or
+  changing package versions. Refer to the cookbook guide for publishing and first-time setup.

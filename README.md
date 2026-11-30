@@ -5,6 +5,13 @@
 GWAS on the whole distribution of a continuous phenotype, not just its mean: variance effects (vQTLs),
 GWAS of mixture distributions, the means of the mixture components, and their membership. G-MoQ enables GWAS of any statistics, biological, or evolutionary parametric model you can write in terms of its effects on the quantiles of the phenotype distribution.
 
+## Cookbook
+
+[Read the G-MoQ Cookbook](https://gushamilton.github.io/GMoQ/) for model-by-model explanations,
+figures and annotated analysis examples. [Edit or add a page](cookbook/README.md): the source
+is in `cookbook/`, and GitHub Actions builds and publishes it automatically. Existing package
+documentation remains in `docs/`.
+
 ## How it works
 
 Two stages, installed separately:
@@ -104,6 +111,7 @@ More in [docs/INPUT_PREPARATION.md](docs/INPUT_PREPARATION.md).
 |---|---|
 | `stage1/` | Stage 1 Python package with its C++ kernel (`gmoq/`, `src/`) and tests |
 | `stage2/` | Stage 2 R package, with tests and vignettes |
+| `cookbook/` | editable Quarto source for the repository’s GitHub Pages site |
 | `docs/` | user documentation ([index](docs/README.md)) and the 1000 Genomes example |
 | `stage2/NEWS.md` | changes; both packages share one version |
 

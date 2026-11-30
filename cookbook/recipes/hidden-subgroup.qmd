@@ -1,0 +1,187 @@
+---
+title: "Hidden disease subgroup"
+slug: "hidden-subgroup"
+basepath: ".."
+recipe: true
+order: 6
+family: "Mixtures"
+example: "HbA1c and diabetes"
+summary: "Follow a third genetic dimension to a small upper component in the HbA1c distribution."
+keywords: "diabetes TCF7L2 occult latent skew-normal subgroup minority three principal components PC3"
+---
+
+## The statistical model
+
+A small group of people with unusually high measurements can change the shape of a population distribution without producing a visible second peak. Consider glycated haemoglobin (HbA1c), a measure of blood glucose over the preceding months. If most participants have values near the centre and a smaller group has higher, more variable values, the pooled histogram can show one main peak and a long upper tail. People with diabetes are a plausible contributor to that tail.
+
+A two-component mixture describes this situation by combining a common distribution and a smaller, broader one. The upper group has population share $\pi$. At any value $y$, the fraction below that value is $F(y)=(1-\pi)F_L(y)+\pi F_U(y)$, where $F_L$ and $F_U$ are the fractions below $y$ in the two groups. Observations where the groups overlap have some probability of coming from either one.
+
+For log HbA1c the paper used **skew-normal** distributions, which allow each group to have a different centre, spread and asymmetry. The model was fitted to HbA1c without diagnosis labels. The components were then ordered by their fitted **mean**, because skew can displace the mean from the model’s location parameter. Recorded diabetes could therefore serve as an external check on what the upper component represented.
+
+## Place the quantiles
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/hidden-subgroup-distribution.svg" alt="Weighted component densities from the two-component skew-normal fit to UK Biobank log HbA1c (441,144 participants). Dots show the pooled Stage 1 kernel density estimate. Ticks mark the 45 empirical quantiles. Both components contribute near the main peak." loading="lazy"><figcaption>Weighted component densities from the two-component skew-normal fit to UK Biobank log HbA1c (441,144 participants). Dots show the pooled Stage 1 kernel density estimate. Ticks mark the 45 empirical quantiles. Both components contribute near the main peak.</figcaption></figure>
+```
+
+The study placed 45 quantiles on the pooled measurements from 441,144 people. The middle of the grid densely samples the narrow peak. The highest quantiles cover a much wider range and carry information about the upper component. Overlap matters here. The estimated upper share was 11.4%, while 4.7% of participants had recorded diabetes. The broad component also reaches into the main peak. Labelling its entire estimated share as diabetes prevalence would count a different quantity from recorded disease.
+
+## Read the genetic profiles
+
+An allele could raise ordinary HbA1c within the larger group, raise it within the smaller group, or change the odds of upper-group membership. Holding both spreads and skews fixed gives three distinct candidate genetic effects. A conventional mean-effect estimate combines their contributions into one number.
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/hidden-subgroup-profiles.svg" alt="Observed log-HbA1c profiles for the TCF7L2 lead and its matched comparison variant at FN3KRP. The TCF7L2 effect rises sharply in the upper tail. Shading gives pointwise 95% intervals from the released pooled standard errors." loading="lazy"><figcaption>Observed log-HbA1c profiles for the TCF7L2 lead and its matched comparison variant at FN3KRP. The TCF7L2 effect rises sharply in the upper tail. Shading gives pointwise 95% intervals from the released pooled standard errors.</figcaption></figure>
+```
+
+The T allele at **rs7903146** in *TCF7L2* has an especially large effect at high quantiles. The comparison variant, **rs1046917** in *FN3KRP*, has a comparable mean-effect signal and a much flatter profile. The paper selected the latter by matching mean-effect strength among leads without evidence of residual skew.
+
+Across **472 lead variants**, noise-whitened PCA supported **three directions**. Their profiles contained location, spread and upper-tail asymmetry. After excluding participants with recorded diabetes, **two directions** remained. On a common log scale, the count of leads with asymmetry beyond a shift and spread fell from **69 of 472 to 4 of 533**. The restricted analysis selected its own leads. These observations motivate a two-component phenotype model with three possible genetic effects. PCA gives the number of distinguishable directions, and external diabetes associations help interpret them.
+
+The released loading curves show the directions themselves. The third direction explains a small fraction of the total, so its comparison against a two-dimensional signal with sampling noise is particularly important.
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/hidden-subgroup-loadings.svg" alt="The three empirical HbA1c principal component loading curves across 45 quantile levels." loading="lazy"><figcaption>Empirical PC loadings among 472 log-HbA1c leads, mapped back from the whitened frame to the phenotype scale. The signs are those in the released table. These curves describe patterns across loci. Each SNP may combine them in different proportions.</figcaption></figure>
+```
+
+**Does PC3 clear the noise threshold?** Start R at the `gmoq-paper-code` repository root. Read the reported sequential parallel-analysis results for all participants and for the diabetes-excluded sample on the log scale. Both samples have already passed the PC1 and PC2 tests. These are the next rows on which the choice depends. [G-MoQ 101](../methods.html#use-pca-to-choose-a-model) gives the code to compute them.
+
+```r
+library(data.table)
+pa <- fread("results/06_traits/moments/pca_parallel.csv")
+comparison <- pa[(arm == "log_hba1c" & component_tested %in% 3:4) |
+                 (arm == "hba1c_nodiab_log" & component_tested == 3)]
+decision <- comparison[, .(sample = arm, PC = component_tested,
+                           observed_pct = round(observed_pct, 3),
+                           null95_pct = round(null_p95_pct, 3),
+                           p = round(p_exceeds_null, 3))]
+print(as.data.frame(decision), row.names = FALSE)
+```
+
+```text
+           sample PC observed_pct null95_pct     p
+        log_hba1c  3        1.544      1.524 0.013
+        log_hba1c  4        1.403      1.496 0.704
+ hba1c_nodiab_log  3        1.462      1.594 0.967
+```
+
+Read the first row as a comparison against a signal with two dimensions plus noise. Only a small share of total variation falls on PC3, but 1.544% exceeds the null’s 95th percentile of 1.524% and the Monte Carlo $p$ is below 0.05. Retain PC3. The next row tests whether PC4 adds anything once three dimensions are allowed. It fails, so stop at **three**. After diabetes exclusion PC3 itself fails, so stop at **two**. The full-sample third direction is close to the threshold. The tail profiles and their response to diabetes exclusion provide the motivation for testing a subgroup model.
+
+## Fit Stage 2
+
+### Select the baseline mixture
+
+Use the same repository root, with `data.table`, `yaml`, `sn` and `gmoq` installed. In a new study, fit the two components to the people analysed in Stage 1 and try several starting values. The paper released the log-likelihood for each start. A larger value means a better fit to the same phenotype under the same model.
+
+```r
+mix_dir <- "results/07_hba1c/mixture"
+starts <- fread(file.path(mix_dir, "mixture_seeds.csv"))
+starts <- starts[fit == "sn2_all" & ok == TRUE][order(-loglik)]
+print(as.data.frame(starts[, .(seed, loglik = round(loglik, 1))]), row.names = FALSE)
+```
+
+```text
+     seed   loglik
+        1 282609.6
+        2 280243.2
+ 20260915 280198.2
+```
+
+Keep the seed-1 fit, then inspect its component weights and densities. The other starts also returned estimates but reached lower likelihoods. If the best fit changes substantially with additional starts, resolve that instability before assigning SNP effects to components.
+
+```r
+source("R/load.R")  # paper helpers, including mixture_weight_matrix()
+components <- fread(file.path(mix_dir, "mixture_params.csv"))[fit == "sn2_all"]
+grid <- fread(file.path(mix_dir, "weight_density.csv"))[mixture == "sn2_all"][order(tau)]
+baseline <- components[, .(component, weight = round(weight, 3),
+                           mean_log = round(mean, 3), sd_log = round(sd, 3))]
+print(as.data.frame(baseline), row.names = FALSE)
+```
+
+```text
+ component weight mean_log sd_log
+     lower  0.886    3.549  0.099
+     upper  0.114    3.737  0.303
+```
+
+The upper component contains about one person in nine, with roughly three times the SD of the lower component. Check those features against the distribution plot. A small component supported only by a handful of extreme observations would make its location effect hard to estimate.
+
+### Estimate the effects of the TCF7L2 allele
+
+Use the fitted baseline to predict how each of the 45 quantiles would move under each genetic effect.
+
+```r
+W <- mixture_weight_matrix(
+  components, taus = grid$tau, q_tau = grid$q_tau, design = "hybrid",
+  stage1_density_file = list(taus = grid$tau, q_tau = grid$q_tau, fhat = grid$f_kde)
+)
+c(parameters = ncol(W), rank = qr(W)$rank)
+```
+
+```text
+parameters       rank
+         3          3
+```
+
+The three columns are linearly independent on this grid. A smaller rank would call for a reduced model because two or more parameter changes would generate indistinguishable profiles.
+
+The helper builds derivatives for the lower and upper locations and for the log-odds of **lower** membership. The location columns use the fitted mixture density. The membership column uses the Stage 1 kernel density. To see exactly what Stage 2 estimates, project the published TCF7L2 profile onto those three columns and propagate the chromosome-specific covariance through the same projection.
+
+```r
+profiles <- fread("results/01_data/lead_profiles/lead_profiles.csv")
+leads <- lead_set_matrix(profiles, "log_hba1c_A_deltamu", grid$tau)
+i <- match("rs7903146", leads$meta$snp_id)
+stopifnot(!is.na(i))
+b <- as.numeric(leads$B[i, ])
+chr <- as.character(leads$meta$chr[i])
+pooled <- p05_sigma0(leads$source, grid$tau)
+Sigma_snp <- pooled[[chr]] / leads$meta$d_resid[i]
+
+A <- solve(crossprod(W), t(W))
+estimate <- drop(A %*% b)
+se <- sqrt(diag(A %*% Sigma_snp %*% t(A)))
+result <- data.frame(
+  parameter = c("upper log-odds", "lower location", "upper location"),
+  estimate = c(-estimate["gamma"], estimate["beta_left"], estimate["beta_right"]),
+  se = se[c("gamma", "beta_left", "beta_right")]
+)
+result$estimate <- round(result$estimate, 5)
+result$se <- round(result$se, 5)
+print(result, row.names = FALSE)
+```
+
+```text
+      parameter estimate      se
+ upper log-odds  0.32686 0.01696
+ lower location  0.00560 0.00028
+ upper location  0.00209 0.00415
+```
+
+The membership sign was reversed to report the **upper** component. Each T allele multiplies the modelled odds of upper membership by about 1.39 ($e^{0.327}$). The lower-component location also rises, by 0.0056 log-HbA1c units. The upper-location SE is about twice its estimate, so these data leave substantial uncertainty about a shift within that group. The membership and location coefficients have different units. The location coefficients condition on component membership, which matters for causal interpretation.
+
+### Check the disease interpretation
+
+Compare the membership associations with an independently defined diabetes outcome across the released, allele-aligned HbA1c leads. Check the relation under both density choices so that its interpretation does not hinge on a particular denominator.
+
+```r
+est <- fread(file.path(mix_dir, "per_lead.csv"))
+rho <- with(est, c(
+  hybrid = cor(sn2_all_hybrid_gamma_up_z, diab_z, method = "spearman", use = "complete.obs"),
+  model  = cor(sn2_all_model_gamma_up_z, diab_z, method = "spearman", use = "complete.obs")
+))
+round(rho, 3)
+```
+
+```text
+hybrid  model
+ 0.808  0.776
+```
+
+Under either weight design, alleles more strongly associated with upper membership also tend to be more strongly associated with diabetes. Together with the exclusion analysis, this supports a diabetes-related interpretation of the upper component. With weak or inconsistent external association, describe the component by its observed HbA1c distribution and leave its biological identity open.
+
+## Sources
+
+- [Label-blind fit, Stage 2 and diabetes comparisons](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/analysis/07_hba1c/02_hba1c_mixture.R)
+- [HbA1c component parameters, weights and per-lead estimates](https://github.com/gushamilton/gmoq-paper-code/tree/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/07_hba1c/mixture)
+- [Profiles, matched variants and diabetes sensitivity analysis](https://github.com/gushamilton/gmoq-paper-code/tree/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/07_hba1c/skew_diabetes)
+- [Observed PCA loadings and parallel-analysis results](https://github.com/gushamilton/gmoq-paper-code/tree/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/06_traits/moments)

@@ -1,0 +1,49 @@
+---
+title: "Sources and code"
+slug: resources
+basepath: "."
+sourcepage: true
+example: "Reference"
+summary: "Find the data behind each recipe, the G-MoQ implementation and the editable Quarto source for this cookbook."
+---
+
+## The paper and repositories
+
+Hamilton, Butler-Laporte, Hartwig, Hemani, Tilling, Davey Smith and Nivard. *Dissecting complex genetic effects and phenotype scale with the Genomic Method of Quantiles*, manuscript v7.2. The cookbook uses the manuscript supplied by the authors and the repository snapshots below.
+
+| Repository | What to use it for |
+|---|---|
+| [GMoQ software](https://github.com/gushamilton/GMoQ/tree/166635d49527e27f8a714247d551c17093e02a55) | Stage 1 quantile GWAS, Stage 2 R functions, fitted weight definitions and the 1000 Genomes chromosome 22 teaching example. |
+| [Paper code and results](https://github.com/gushamilton/gmoq-paper-code/tree/031aae98736aeffd4ab1da8d457d2a9ac5c367bd) | Released baseline quantiles, lead-variant slopes, covariance matrices, mixture fits, PCA loadings and the scripts behind the paper’s figures. |
+
+## Worked-example inputs
+
+| Recipe | Material used |
+|---|---|
+| [Mixture distributions](recipes/normal-mixture.html) | UK Biobank testosterone histogram, observed SNP profiles and fitted skew-normal estimates. The simpler normal-mixture code uses the package’s public chromosome 22 simulation. |
+| [Log-normal effects](recipes/log-normal.html) | Raw BMI baseline quantiles, 639 log-BMI lead profiles, and released raw-scale statistics for the *FTO* lead rs1421085. |
+| [Variance QTL](recipes/variance-qtl.html) | UK Biobank FEV1/FVC baseline, rs12914385 quantile effects and covariance, and the paper’s genotype-by-smoking and genotype-by-sex comparisons. The chromosome 22 simulation supplies a known-effect calibration. |
+| [Hurdle](recipes/hurdle.html) | A simulated structural-zero phenotype. The example borrows the paper’s JCV quantile grid and a genotype-information summary. |
+| [Tobit](recipes/tobit.html) | A floor-calibrated simulation and the released comparison of G-MoQ and exact Tobit estimates in 97 female testosterone leads. The female-only censored scan itself is an analysis input for an authorised cohort. |
+| [Hidden subgroup](recipes/hidden-subgroup.html) | Fitted skew-normal components, HbA1c lead-variant profiles, chromosome-matched covariance and diabetes associations from the paper. |
+| [SNP-level dominance](recipes/dominance.html) | Bilirubin baseline, empirical PC loadings, lead profiles and pooled covariance. The genotype-level validation requires individual data. |
+
+The UK Biobank figures use aggregate tables. The homepage shows the observed rs12914385 quantile effects for lung function alongside the cookbook’s location–scale fit. The small model-index illustrations are schematic.
+
+## Use the examples in R
+
+For paper-code examples, run R from the paper repository root. `R/load.R` loads `data.table`, `yaml` and the shared analysis helpers. Each recipe names any additional packages and local inputs. The paper’s released lead profiles support individual worked fits. Full-scan examples expect a Stage 1 summary file, its pooled covariance and accompanying metadata for the same scan.
+
+For the chromosome 22 examples, use the public example’s Stage 1 outputs. Its README describes how to generate them and gives the reference estimates for the example seed. [Chromosome 22 example and reference output](https://github.com/gushamilton/GMoQ/tree/166635d49527e27f8a714247d551c17093e02a55/docs/examples/1kg_chr22)
+
+## Edit the cookbook
+
+The [cookbook source on GitHub](https://github.com/gushamilton/GMoQ/tree/main/cookbook) is the editable version. Change a `.qmd` page in GitHub or in a local checkout. Pull requests get a build check and a downloadable preview; changes merged into `main` automatically rebuild and publish this site.
+
+To add a model, copy a file in `recipes/`, change its title and model metadata, and replace its text, figures and code. The index, model-family filters and search collect the new recipe automatically. Edit the homepage in `index.qmd`. The [editing and publishing guide](https://github.com/gushamilton/GMoQ/blob/main/cookbook/README.md) explains the file layout, local preview and how to add figures.
+
+**Edit the source, not the rendered website.** HTML pages are generated from the `.qmd` files, templates and assets. An edit made only to the generated HTML disappears at the next build and leaves the source out of sync with what readers see. GitHub Actions builds the website from the reviewed source and publishes it directly; do not upload a rendered folder or commit generated pages.
+
+[Download the editable Quarto project](gmoq-cookbook-source.zip) for local use. The archive includes the recipes, figures, their generating scripts and shared site design. Run `quarto render` in the extracted project folder to create a local preview. Submit source edits to GitHub so future builds retain them.
+
+The [package documentation](https://github.com/gushamilton/GMoQ/tree/main/docs) remains in the repository alongside the software.
