@@ -1,0 +1,30 @@
+project:
+  type: default
+  output-dir: dist
+  render:
+    - index.qmd
+    - decisions.qmd
+    - methods.qmd
+    - resources.qmd
+    - recipes/*.qmd
+  pre-render: python3 scripts/build_index.py
+  post-render: python3 scripts/package_source.py
+  resources:
+    - assets/**
+    - figures/*.svg
+filters:
+  - scripts/console-output.lua
+  - scripts/model-index.lua
+format:
+  html:
+    template: templates/book.html
+    theme: none
+    html-math-method: mathml
+    toc: true
+    toc-depth: 2
+    section-divs: true
+    code-copy: false
+    anchor-sections: false
+    highlight-style: pygments
+execute:
+  enabled: false

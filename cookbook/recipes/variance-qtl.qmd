@@ -1,0 +1,247 @@
+---
+title: "Variance QTL"
+slug: "variance-qtl"
+basepath: ".."
+recipe: true
+order: 3
+family: "Scale & variance"
+example: "Lung function and smoking"
+summary: "An effect on the variance of lung function at a specific locus reveals an interaction with smoking."
+keywords: "vQTL yQTL dispersion GxE GxG interaction smoking FEV1 FVC CHRNA3 CHRNA5 sex urate SLC2A9 1000 Genomes"
+---
+
+## The statistical model
+
+An allele can have a larger effect on lung function in people who have smoked than in people who have never smoked. Suppose you have lung-function measurements and genotypes, but no smoking histories. People with the same genotype then include a mix of ever- and never-smokers. If an extra copy of the allele moves the two groups’ average lung function farther apart, measurements become more variable among people carrying that allele. If it brings the groups closer together, their pooled measurements can become less variable. This can happen even when the spread *within* each smoking group stays the same.
+
+A locus associated with a difference in phenotypic variance across genotypes is called a **variance quantitative trait locus** (vQTL). An unmeasured **gene–environment interaction** (G×E) is one reason to look for vQTLs. **Gene–gene interaction** (G×G) can leave the same signature if the effect of one allele depends on which alleles a person carries at a second locus. A difference in spread gives us a reason to investigate a modifier. Establishing which one is involved requires information about the exposure or the second genotype. The scale on which we measure the trait can also affect its spread.
+
+### A model for the pooled measurements
+
+G-MoQ can summarise the pooled pattern with a normal **location–scale model**. Write $g$ for the centred number of effect alleles and let
+
+$$Y\mid g \sim \mathcal{N}\big(\mu+ag,\ \sigma^2+vg\big).$$
+
+One additional allele changes the model mean by $a$ and its variance by $v$, in squared phenotype units. The variance must stay positive over the observed dosages. This working model needs no smoking information. A separate interaction model can later test whether the allelic effect differs between ever- and never-smokers.
+
+## Place the quantiles
+
+The paper measured lung function as **FEV1/FVC**, the fraction of a person’s forced vital capacity that they exhale in the first second. In 345,566 UK Biobank participants, the 2nd, 50th and 98th percentiles were **57.6%, 76.5% and 85.3%**. The longer lower tail makes a symmetric normal baseline an approximation. Use the pooled percentiles because these are the positions at which Stage 1 estimated each allele’s effects.
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/variance-qtl-lung-baseline.svg" alt="Observed FEV1/FVC has a long lower tail. Quantile marks are far apart at the low end and cluster around 76 to 80 percent." loading="lazy"><figcaption>UK Biobank FEV1/FVC. Each tick is one of the 45 pooled quantiles. The dots give the released density estimate at those quantiles, covering the 2nd through 98th percentiles.</figcaption></figure>
+```
+
+## Read the genetic profiles
+
+Near the baseline, the per-allele quantile effect is
+
+$$b(\tau)\simeq a+v\,\frac{\Phi^{-1}(\tau)}{2\sigma}.$$
+
+For an allele that increases variance, the lower quantiles move down and the upper quantiles move up. Adding a mean effect offsets the entire curve and can put both tails on the same side of zero. The tilt still carries information about variance.
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/variance-qtl-profiles.svg" alt="Model-predicted slopes on a normal baseline with unit variance. A mean effect of +0.25 shifts each quantile equally. A variance effect of +0.30 opens the tails in opposite directions. These are first-order Stage 2 profiles evaluated on the 45-quantile grid." loading="lazy"><figcaption>Model-predicted slopes on a normal baseline with unit variance. A mean effect of +0.25 shifts each quantile equally. A variance effect of +0.30 opens the tails in opposite directions. These are first-order Stage 2 profiles evaluated on the 45-quantile grid.</figcaption></figure>
+```
+
+Across independent variants, pure variance effects follow **one** direction, even if some alleles increase spread and others decrease it. Independently varying effects on location and variance can support **two**. In the paper’s lung-function analysis, parallel analysis retained **two PCs** in the pooled sample and **one** when the analysis was repeated in never-smokers. The never-smoker scan was smaller (184,580 people), so reduced power could also contribute to the loss of PC2. The direct smoking-interaction test below helps distinguish these explanations. A PC summarises a pattern across loci. Its sign depends on the chosen orientation. [G-MoQ 101](../methods.html#use-pca-to-choose-a-model) walks through the decision to retain a PC.
+
+## Fit Stage 2 to lung function {#fit-stage-2}
+
+Start R at the root of the paper repository with the GMoQ Stage 2 package installed. Select **rs12914385** at the **CHRNA3/CHRNA5** smoking-dependence locus. The released files contain the allele-aligned effects at all 45 quantiles. The covariance comes from the same trait and chromosome, divided by the SNP’s residual genotype sum of squares (`d_resid`). Print three quantiles first. Multiplying a fraction by 100 expresses its change in **percentage points** (pp).
+
+```r
+source("R/load.R")
+library(gmoq)
+
+tau <- tau_grid()
+leads <- fread("results/01_data/lead_profiles/lead_profiles.csv")
+lung <- lead_set_matrix(leads, "fev1_fvc_ratio_A_deltamu", tau)
+i <- match("rs12914385", lung$meta$snp_id)
+stopifnot(!is.na(i))
+
+b <- as.numeric(lung$B[i, ])
+chr <- as.character(lung$meta$chr[i])
+V <- p05_sigma0(lung$source, tau)[[chr]] / lung$meta$d_resid[i]
+
+show <- round(tau, 3) %in% c(0.02, 0.50, 0.98)
+print(data.frame(percentile = 100 * tau[show],
+                 allele = lung$meta$effect_allele[i],
+                 change_pp = round(100 * b[show], 3),
+                 se_pp = round(100 * sqrt(diag(V))[show], 3)),
+      row.names = FALSE)
+```
+
+```text
+ percentile allele change_pp se_pp
+          2      C     0.695 0.120
+         50      C     0.071 0.017
+         98      C     0.014 0.024
+```
+
+An additional C allele raises the 2nd percentile by about 0.70 percentage points. At the 98th percentile the estimate is close to zero. The distance between those percentiles therefore narrows, even though both estimates are positive. A constant mean shift would move both percentiles by the same amount.
+
+Build the two G-MoQ columns using the lung-function baseline. Fit all 45 quantile effects by ordinary least squares. Here `A` maps the observed slopes into a fitted mean and variance effect, and `A %*% V %*% t(A)` carries the correlations between slopes into the standard errors.
+
+```r
+folder <- "results/01_data/baseline_quantiles"
+base <- fread(file.path(folder, "baseline_summary.csv"))[trait == "fev1_fvc_ratio"]
+grid <- fread(file.path(folder, "baseline_quantiles.csv"))[trait == "fev1_fvc_ratio"][order(tau)]
+stopifnot(identical(round(tau, 3), round(grid$tau, 3)))
+
+W <- make_weights_vqtl(tau, grid$q, mu = base$mean, sd = base$sd)
+A <- solve(crossprod(W), t(W))
+estimate <- drop(A %*% b)
+se <- sqrt(diag(A %*% V %*% t(A)))
+
+units <- c(100, 100^2)
+print(data.frame(parameter = c("mean (pp)", "variance (pp^2)"),
+                 estimate = round(units * estimate, 3),
+                 se = round(units * se, 3)), row.names = FALSE)
+```
+
+```text
+       parameter estimate    se
+       mean (pp)    0.124 0.015
+ variance (pp^2)   -1.740 0.207
+```
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/variance-qtl-lung-profile.svg" alt="The observed per-C effect is highest at low FEV1/FVC percentiles and flattens at the upper end. The fitted location–scale profile misses part of this curvature." loading="lazy"><figcaption>Each dot is the observed Stage 1 effect of the C allele. The line is the cookbook’s two-parameter fit to those same 45 effects.</figcaption></figure>
+```
+
+**How much weight should we give the variance estimate?** The fit captures the narrowing, but the observed effect flattens in the upper tail and the fitted line continues down. A useful check is the paper’s direct estimate of variance change, which integrates the quantile profile using the empirical baseline. At this SNP it gives **−1.293 pp² (SE 0.153)**. Both approaches support reduced spread per C allele. The numerical magnitude depends on how the profile is summarised. The value **−1.740 pp²** is this cookbook’s normal-model projection.
+
+## Test the candidate modifier
+
+The paper tested whether the per-allele association with FEV1/FVC differed between **ever-smokers and never-smokers**. It fitted a genotype-by-ever-smoking term in 345,527 participants. Figure 7c compares that term’s z-statistic with each lead variant’s PC2 score from the pooled quantile profiles. For log urate, Figure 7b makes the corresponding comparison with an explicit genotype-by-sex test.
+
+```r
+fig7 <- fread("paper_assets/fig7_hidden_biology_source.csv")
+smoking <- fig7[panel == "c"]
+urate <- fig7[panel == "b"]
+
+# In these two panels x is the interaction z and y is the plotted PC2 score.
+print(data.frame(comparison = c("FEV1/FVC x smoking", "log urate x sex"),
+                 leads = c(nrow(smoking), nrow(urate)),
+                 r = round(c(cor(smoking$x, smoking$y),
+                             cor(urate$x, urate$y)), 3)),
+      row.names = FALSE)
+
+print(as.data.frame(smoking[snp_id == "rs12914385",
+      .(snp_id, interaction_z = round(x, 2), PC2 = round(y, 2))]),
+      row.names = FALSE)
+```
+
+```text
+         comparison leads      r
+ FEV1/FVC x smoking   421 -0.269
+    log urate x sex   396  0.822
+     snp_id interaction_z   PC2
+ rs12914385         11.37 -7.35
+```
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/variance-qtl-smoking.svg" alt="Across 421 lead variants the association between interaction z and PC2 is modest and negative. rs12914385 lies apart from the others at interaction z 11.37 and PC2 −7.35." loading="lazy"><figcaption>Replotted from Figure 7c. Each point is a lung-function lead variant. The genotype-by-smoking test used smoking histories. The pooled PC2 score was calculated without them.</figcaption></figure>
+```
+
+**What supports smoking as a modifier?** The correlation across the 421 leads is modest ($r=-0.269$). At rs12914385 the direct interaction is strong ($z=11.37$), and the association with lung function is stronger in ever-smokers. The locus is also associated with smoking behaviour. These results establish that the allelic association differs by smoking history, while leaving open how much reflects differences in tobacco exposure or in the biological response to it.
+
+**Why can sex still matter after adjustment?** The Stage 1 log-urate model already allowed women and men to have different average urate levels. A main effect of sex still assigns the same allelic slope to both groups. The paper tested genotype-by-sex interactions in 440,735 participants. Across 396 leads, PC2 tracked the interaction statistic ($r=0.822$). The paper found larger allelic effects in women at **SLC2A9**, and the men-only quantile analysis retained one PC. Here, directly comparing slopes by sex explains why a second pooled direction can remain after covariate adjustment.
+
+## Check recovery with a simulated trait
+
+The public **GMoQ** example uses real chromosome 22 genotypes from 2,504 people in the 1000 Genomes Project and a **simulated phenotype**. Three variants change its variance by 0.30 per minor allele. Use the working directory produced by steps 1–3 of the example. Those steps generate the phenotype, simulated truth, Stage 1 statistics and pooled covariance locally. The summary estimates for the reference seed are also published in the example README.
+
+Read the quantile grid from the Stage 1 metadata and construct the two columns for mean and variance. The example has complete phenotypes for its analysed participants. With other data, restrict the baseline to the Stage 1 sample.
+
+```r
+library(data.table)
+library(gmoq)
+
+work <- file.path(path.expand(Sys.getenv("GMOQ_1KG_DIR", "~/gmoq_1kg_example")),
+                  "work")
+prefix <- file.path(work, "s1_variance")
+tau <- unlist(jsonlite::fromJSON(paste0(prefix, ".sigma0.meta.json"))$taus)
+y <- fread(file.path(work, "pheno.txt"))$variance
+q <- as.numeric(quantile(y, tau, type = 8))
+
+W <- make_weights_vqtl(taus = tau, q_tau = q, mu = mean(y), sd = sd(y))
+j <- c(1, which.min(abs(tau - 0.5)), length(tau))
+check_weights <- data.frame(
+  tau = tau[j], mean_weight = W[j, "beta_mu"],
+  variance_sign = sign(W[j, "beta_sigma2"])
+)
+print(check_weights, row.names = FALSE)
+```
+
+Expected output on the default grid:
+
+```text
+  tau mean_weight variance_sign
+ 0.02           1            -1
+ 0.50           1             0
+ 0.98           1             1
+```
+
+The constant first column means that a positive mean effect moves every percentile upwards. The signs of the second column show what distinguishes an increase in variance. It lowers the 2nd percentile, leaves the median in place and raises the 98th percentile. If this check gives the opposite ordering, verify the quantile order and parameter column before fitting any SNPs.
+
+The normal-baseline builder uses $1$ and $\Phi^{-1}(\tau)/(2\sigma)$ as its columns. A strongly skewed trait can require different weight columns. Inspect the baseline fit and residual profile when applying this model to measured data.
+
+Project each SNP's Stage 1 slopes onto both columns and obtain standard errors using the pooled cross-quantile covariance. Join the three causal variants to their simulation truth to inspect the signed effects on the package's reported allele.
+
+```r
+fit <- as.data.table(param_gwas_from_file(
+  stage1_file = paste0(prefix, ".stage1.tsv.gz"),
+  sigma0_file = paste0(prefix, ".sigma0.tsv.gz"),
+  W = W, cov_source = "pooled",
+  se_mode = "tau_cov", tau_cov_estimator = "ols"
+))
+
+truth <- fread(file.path(work, "truth.tsv"))[model == "variance"]
+check <- merge(truth[, .(snp_id, truth)], fit, by = "snp_id")
+comparison <- data.frame(truth = check$truth, estimate = round(check$beta_sigma2, 2))
+print(comparison[order(comparison$estimate), ], row.names = FALSE)
+```
+
+Expected estimates for seed 2026 with pooled covariance, sorted to match this printout. The package README reports these to two decimal places and gives standard errors of about 0.05.
+
+```text
+ truth estimate
+  -0.3    -0.39
+  -0.3    -0.36
+   0.3     0.28
+```
+
+The first two negative estimates recover the simulated change on the **reported allele**. The simulation increased variance per *minor* allele. At those two SNPs, the BGEN effect allele is the major allele, so another copy decreases the expected variance.
+
+**Did the fit recover the intended effect?** The example judges recovery using both size and precision. Its target-parameter criterion requires every simulated causal effect to fall within three standard errors of its known value and have a p-value below $10^{-4}$. Its off-target check asks whether the mean effects lie within three standard errors of their true value of zero. These are checks for this simulation.
+
+```r
+checks <- with(check, c(
+  variance_within_3_se = all(abs(beta_sigma2 - truth) < 3 * beta_sigma2_se),
+  variance_detected = all(beta_sigma2_p < 1e-4),
+  mean_within_3_se_of_zero = all(abs(beta_mu) < 3 * beta_mu_se)
+))
+print(checks)
+```
+
+Expected checks for the package’s reference run:
+
+```text
+    variance_within_3_se        variance_detected mean_within_3_se_of_zero
+                    TRUE                     TRUE                     TRUE
+```
+
+If recovery fails, start with the row that failed. A precise estimate of the opposite sign suggests checking allele orientation first. A large standard error with the correct sign suggests limited precision. For measured traits, the truth column is unavailable. Use `beta_sigma2` and its SE to report the estimated change in squared phenotype units per allele, and `beta_sigma2_p` to test that change while allowing a mean effect. A small `Q_pval` flags residual structure after allowing both a shift and a variance change. Inspect the residuals across quantiles before interpreting the two coefficients as a complete explanation.
+
+The paper's separate normal-dispersion simulation provides an aggregate check at a much larger sample size. For 1,000 SNP estimates at $N=400{,}000$, the pooled-covariance fit had bias **−0.00028** relative to the target projection and **96.0%** coverage of its nominal 95% intervals. The corresponding run allowing both location and dispersion effects gave **94.2%** coverage.
+
+## Sources
+
+- [Pooled baseline quantiles, lead profiles and chromosome covariances](https://github.com/gushamilton/gmoq-paper-code/tree/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/01_data)
+- [Variance estimates from the empirical quantile profiles](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/06_traits/moments/lead_moments.csv)
+- [Figure 7 interaction and PC2 values](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/paper_assets/fig7_hidden_biology_source.csv), [figure code](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/figures/fig7_hidden_biology.R) and [stratified and per-lead results](https://github.com/gushamilton/gmoq-paper-code/tree/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/06_traits/hidden_biology)
+- [1000 Genomes chromosome 22 example, inputs and reference results](https://github.com/gushamilton/GMoQ/tree/166635d49527e27f8a714247d551c17093e02a55/docs/examples/1kg_chr22)
+- [Stage 2 variance-QTL weight definition](https://github.com/gushamilton/GMoQ/blob/166635d49527e27f8a714247d551c17093e02a55/stage2/man/make_weights_vqtl.Rd) and [example Stage 2 script](https://github.com/gushamilton/GMoQ/blob/166635d49527e27f8a714247d551c17093e02a55/docs/examples/1kg_chr22/04_stage2.R)
+- [Paper simulation results, study S3](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/08_simulations/summary/table_s2_numerical_summary.csv)

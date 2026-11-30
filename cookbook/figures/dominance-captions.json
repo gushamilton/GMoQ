@@ -1,0 +1,4 @@
+{
+  "distribution": "UK Biobank pooled log total bilirubin. The density line connects the released Stage 1 kernel estimates at the 45 empirical quantiles, spanning the 2nd to 98th percentile. The rug shows where those quantiles fall on the measured scale.",
+  "profiles": "Top, empirical PC1 and PC2 loadings for log bilirubin, mapped from whitened space back to quantile units. Bottom, observed Stage 1 effects per trait-increasing allele for rs11683974 (T, UGT1A region) and rs4149056 (C, SLCO1B1). The UGT1A-region lead has a steeper upper-tail profile. The dominance association reported in Table 1 was tested separately in participant data."
+}

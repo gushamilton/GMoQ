@@ -1,0 +1,4 @@
+{
+  "distribution": "Simulated measurements from 24,000 people. A log-normal latent distribution was calibrated so that 15.7% fall below 0.35 nmol/L, matching the female testosterone assay example. The curve shows the recorded values, with 7 requested quantiles at the floor.",
+  "profiles": "Top, analytic location and SD derivatives on the log scale for a Gaussian latent log-trait, shown only at interior quantiles. Bottom, signed published estimates for 97 UK Biobank female lead variants. The dotted line marks equality with exact Tobit maximum likelihood. The origin-constrained slope is 0.992 for censored G-MoQ and 0.578 after dropping censored observations (Extended Data Fig. 1)."
+}

@@ -1,0 +1,215 @@
+---
+title: "G-MoQ 101"
+slug: methods
+basepath: "."
+methodpage: true
+summary: "A tutorial in which we follow G-MoQ of one blood measurement from its population distribution to a final genetic model. At each step, we discuss and use the R output to decide how to proceed."
+---
+
+## Start with a phenotype distribution
+
+Suppose you measure glycated haemoglobin (HbA1c) in a population. Many people have measurements close together, while a smaller number have much higher values. The population mean alone tells you little about how far that upper tail extends. A quantile answers a question in the units of the measurement. The median is the value at the halfway point in the ordered measurements. The 98th percentile marks the point reached after counting through 98% of them.
+
+### How does a SNP affect a percentile?
+
+An ordinary GWAS uses linear regression to ask how much **mean HbA1c** changes per additional allele. Suppose the allele is associated with higher mean HbA1c. Does the whole distribution shift upwards, or is the association concentrated in the upper tail? Both patterns can give the same mean effect in a GWAS.
+
+**Quantile regression** lets us ask about effects at a particular percentile, such as the median or the 98th. Classical quantile regression estimates the percentile among people with a given genotype and covariate values. G-MoQ uses **unconditional quantile regression**. It asks how the percentile of the whole study population would move if the allele were a little more common, accounting for the chosen covariates. Everyone contributes to estimating the 98th-percentile effect, including people whose HbA1c falls below that cutoff. It’s not crucial at this stage, but without additional assumptions we cannot interpret the quantile effect as the effect on a specific individual at the 98th percentile. We do not need that interpretation here.
+
+### What can we learn from 45 GWAS of one trait?
+
+In the paper, Stage 1 by default repeats that calculation at **45 percentiles** from the 2nd to the 98th, for every SNP. Read across the genome at the median and you have a GWAS of median HbA1c. Read across all 45 percentiles for **one SNP** and you have its **quantile-effect profile**. These are 45 GWAS of the same trait in the same people, so their estimates have (highly) correlated errors.
+
+```{=html}
+<figure class="scientific-figure" id="hba1c-quantile-profile"><img src="figures/methods-hba1c-quantile-profile.svg" alt="Across the 45 HbA1c percentiles, the effect per T allele at rs7903146 rises from +0.0068 log units at the median to +0.0683 at the 98th percentile."><figcaption><strong>How to read a quantile-effect profile.</strong> Every dot is the estimate for the same T allele at <i>TCF7L2</i> (rs7903146) from one percentile’s GWAS. Find 50 on the horizontal axis and read up to the dot. Its height gives the estimated change in median log HbA1c per T allele. At 98, the estimate is about ten times as large. An equal shift at every percentile would give a horizontal profile. Shading shows a pointwise 95% confidence interval at each percentile. <a href="https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/07_hba1c/skew_diabetes/profiles.csv">Source data</a></figcaption></figure>
+```
+
+**If you have a model in mind**, Stage 2 uses the 45 estimates together. Suppose HbA1c contains a smaller group with elevated values. An allele that raises HbA1c within the larger group and an allele that increases the proportion in the high-HbA1c group predict different profiles. A mixture model can estimate how much each contributes and show where its predictions fit the observed effects.
+
+**If you have no strong prior model**, compare profiles across independent lead SNPs. Do they all follow one curve, with some alleles having larger effects than others? Or do some leads chiefly move the upper tail while others shift the whole distribution? G-MoQ uses principal component analysis (PCA), accounting for correlated errors, to test whether a second or third pattern is distinguishable from noise. This comparison is scale-free for small allelic effects. Taking logs, for example, can change how steep the profiles look while preserving the number of distinct directions/PCs you'd find. The patterns guide the choice of a follow-up model. [Analytical decision guide](decisions.html)
+
+### Find the percentiles in the data
+
+Open R at the root of **gmoq-paper-code**, with `data.table` and `yaml` installed. The paper analysed log HbA1c. Exponentiating its released quantiles lets us read them in mmol/mol.
+
+```r
+source("R/load.R")
+baseline <- fread("results/01_data/baseline_quantiles/baseline_quantiles.csv")
+hba1c <- baseline[trait == "log_hba1c"][order(tau)]
+landmarks <- hba1c[round(tau, 3) %in% c(.02, .50, .98)]
+print(data.frame(percentile = 100 * landmarks$tau,
+                 HbA1c_mmol_mol = round(exp(landmarks$q), 1)),
+      row.names = FALSE)
+```
+
+```text
+ percentile HbA1c_mmol_mol
+          2           27.4
+         50           35.2
+         98           54.5
+```
+
+The two intervals each contain 48% of the sample. The lower interval covers 7.8 mmol/mol and the upper interval covers 19.3 mmol/mol. The 45 quantiles therefore let us examine a long upper tail without presupposing what produced it. If several percentiles coincide at an assay floor or a genuine zero, work out what those observations mean before selecting the grid. The [Tobit](recipes/tobit.html) and [hurdle](recipes/hurdle.html) recipes show the two decisions.
+
+## Read the Stage 1 profile
+
+We now know where the percentiles lie. To estimate how a SNP moves one of them, Stage 1 records which side of the cutoff each person’s measurement falls on. It also estimates how densely measurements cluster near that cutoff. Together these define the recentred influence function (RIF), which Stage 1 regresses on allele dosage and the chosen covariates. In a continuous part of the distribution the RIF is
+
+$$
+RIF(y;Q_\tau)=Q_\tau+\frac{\tau-\mathbf{1}(y\leq Q_\tau)}{\widehat f(Q_\tau)}.
+$$
+
+The slopes come from the same people, so their errors are correlated. For SNP $s$ on chromosome $c$, the paper uses the pooled covariance $V_s=\Sigma_{0,c}/d_s$, where $d_s$ is the residual dosage sum of squares. Read the profile for the *TCF7L2* lead and pair it with the covariance from chromosome 10.
+
+```r
+tau <- tau_grid()
+profiles <- fread("results/01_data/lead_profiles/lead_profiles.csv")
+leads <- lead_set_matrix(profiles, "log_hba1c_A_deltamu", tau)
+i <- match("rs7903146", leads$meta$snp_id)
+stopifnot(!is.na(i))
+
+b <- as.numeric(leads$B[i, ])
+chr <- as.character(leads$meta$chr[i])
+pooled <- p05_sigma0(leads$source, tau)
+V <- pooled[[chr]] / leads$meta$d_resid[i]
+
+keep <- round(tau, 3) %in% c(.02, .50, .98)
+cat(leads$meta$snp_id[i], "effect allele", leads$meta$effect_allele[i], "\n")
+print(data.frame(tau = tau[keep], beta = round(b[keep], 5),
+                 se = round(sqrt(diag(V))[keep], 5)), row.names = FALSE)
+```
+
+```text
+rs7903146 effect allele T
+  tau    beta      se
+ 0.02 0.00176 0.00112
+ 0.50 0.00680 0.00030
+ 0.98 0.06833 0.00375
+```
+
+Per T allele, the effect at the 98th percentile is about ten times the effect at the median, in log-HbA1c units. The upper-tail estimate is also less precise. This motivates testing a constant shift for this SNP. To find out whether other loci share its shape, bring all 472 lead profiles into the analysis.
+
+## Use PCA to choose a model
+
+If every locus has the same profile shape, a single curve and a multiplier per locus can describe them all. If some loci mainly shift HbA1c while others move the upper tail, a second curve can help. Principal component analysis (PCA) estimates these shared directions from the profiles. The question is **how many directions are distinguishable from sampling noise?**
+
+Whiten the profiles using the common covariance frame. This expresses each direction in units of its sampling noise. The paper’s uncentred PCA then scales each whitened row to unit length so a large-effect SNP does not dominate simply by its magnitude. Pass the whitened profiles to both helpers *before* normalising them. The parallel-analysis helper handles normalisation internally and needs the original lengths to simulate noise.
+
+```r
+frame <- whiten_frame(pooled[["mean"]])
+Y <- sweep(leads$B %*% t(frame$to_white), 1,
+           sqrt(leads$meta$d_resid), "*")
+cat(nrow(Y), "lead variants;", ncol(Y), "whitened directions\n")
+
+pc <- pca_unit(Y)
+pa <- parallel_analysis(Y, draws = 300, seed = 20260923)
+pa$n_components
+```
+
+```text
+472 lead variants; 45 whitened directions
+[1] 3
+```
+
+**Why three?** Sequential parallel analysis tests one additional component at a time. For PC3 it keeps the best two-dimensional signal, adds simulated noise, and asks how large the third component would be under that model. Print the observed percentage of whitened shape variation, the 95th percentile of that simulated percentage, and the Monte Carlo p-value. This display function works with the live result or a saved results table.
+
+```r
+show_pc <- function(x) {
+  print(data.frame(
+    PC = x$component_tested,
+    observed_pct = round(x$observed_pct, 3),
+    null95_pct = round(x$null_p95_pct, 3),
+    p = round(x$p_exceeds_null, 4)
+  ), row.names = FALSE)
+}
+show_pc(head(pa$table, 4))
+```
+
+This is the console output from the worked run on the released profiles. The paper’s archived thresholds and p-values differ slightly in the last digits for some rows. Both runs retain three components.
+
+```text
+ PC observed_pct null95_pct      p
+  1       56.808      3.813 0.0033
+  2        5.945      1.662 0.0033
+  3        1.544      1.524 0.0133
+  4        1.403      1.500 0.7110
+```
+
+Read the rows in order. **Retain PC1 and PC2** because each exceeds what the preceding, simpler model explains. **Retain PC3** because 1.544% exceeds 1.524%, with $p=0.0133$. **Stop at PC4** because 1.403% is well within the noise expected after fitting three dimensions. The helper stops at the first row with $p>0.05$ and returns the number retained before that row. The 95th-percentile column makes the comparison visible. A small percentage can matter if it is unusually large for that particular component.
+
+### When would you keep two?
+
+Read the matching analysis after excluding people with recorded diabetes. The source table holds the complete sequential results, so you can inspect this decision without rerunning a second PCA.
+
+```r
+reference <- fread("results/06_traits/moments/pca_parallel.csv")
+without_diabetes <- reference[arm == "hba1c_nodiab_log"]
+show_pc(without_diabetes[component_tested %in% 2:3])
+```
+
+```text
+ PC observed_pct null95_pct      p
+  2        2.630      1.651 0.0033
+  3        1.462      1.594 0.9668
+```
+
+Here PC2 passes, then PC3 falls below its threshold. **Keep two PCs for this analysis.** The full-sample third direction was close to its threshold in percentage terms. Comparing the two results shows why the authors investigated whether a minority subgroup contributed to it. The restricted analysis used its own set of 533 leads, so the change in rank alone cannot identify diabetes as the cause.
+
+For your own trait, use the retained count to decide how many distinct shapes to inspect. If a Monte Carlo p-value is close to 0.05, increase the number of draws and check whether the decision is stable. Inspect which loci contribute to a marginal component. One locus with unusual measurements merits a different follow-up from an upper-tail pattern shared by several independent loci.
+
+### From PC count to a biological hypothesis
+
+Map the retained directions back to the quantile scale. The sign of a PC is arbitrary. For comparing shapes, the paper orients the curves consistently and scales each to unit length. The [HbA1c recipe](recipes/hidden-subgroup.html#read-the-genetic-profiles) shows the published curves alongside individual SNP profiles.
+
+```r
+retained <- seq_len(pa$n_components)
+loadings <- frame$to_tau %*% pc$vectors[, retained, drop = FALSE]
+```
+
+Three PCs support three distinguishable patterns of SNP effects. A phenotype with **two** overlapping subgroups could produce all three if alleles can shift either subgroup’s location or change the balance between them. That reasoning led to a mixture fitted without diagnostic labels. The investigators then checked its membership estimates against diabetes associations. With a different phenotype, other models could generate the same number of directions.
+
+Under a smooth increasing change of phenotype scale, the slopes and their covariance transform together. This preserves the whitened geometry to first order, even though the loading curves expressed in the new phenotype units can look quite different.
+
+PCs describe orthogonal directions. If, for example, PC1 explains 90% of the variation and PC2 only 4%, this does not mean there are two biological processes, one dominant and the other less important. If two biological processes have highly correlated genetic effects, PC1 can capture much of their shared signal, leaving PC2 to capture the remaining orthogonal variation. The PCs are a starting point for exploring those processes.
+
+## Project onto a Stage 2 model
+
+Start with a model you can check directly. If a SNP shifts the whole distribution by one amount, the model predicts a flat line through its 45 quantile effects. The height of the fitted line is the shift estimate. Use the same allele, phenotype scale and grid you used for the observed profile.
+
+More generally, each column of the Stage 2 matrix $W$ gives the change expected at every quantile when one model parameter changes by one unit. For a baseline CDF $F(y;\theta)$ with continuous density $f$, those weights are
+
+$$W_{tj}=\frac{\partial Q(\tau_t)}{\partial\theta_j}
+       =-\frac{\partial_{\theta_j}F(Q(\tau_t);\theta)}{f(Q(\tau_t);\theta)}.$$
+
+A shift gives a column of ones. With a full-rank design the paper uses ordinary least squares, $\widehat\theta_s=A b_s$ with $A=(W^\top W)^{-1}W^\top$. The covariance of the estimates is $A V_s A^\top$. Fit this simplest model to *TCF7L2*, then check the difference between its upper-tail and median effects. The flat model predicts a difference of zero. Using their covariance gives the standard error of that difference.
+
+```r
+W <- cbind(shift = rep(1, length(tau)))
+A <- solve(crossprod(W), t(W))
+theta <- drop(A %*% b)
+shift_se <- sqrt(diag(A %*% V %*% t(A)))
+
+contrast <- as.numeric(round(tau, 3) == .98) - as.numeric(round(tau, 3) == .50)
+tail_difference <- sum(contrast * b)
+tail_se <- sqrt(drop(t(contrast) %*% V %*% contrast))
+print(data.frame(quantity = c("Fitted shift", "98th minus median"),
+                 estimate = round(c(theta, tail_difference), 5),
+                 se = round(c(shift_se, tail_se), 5)), row.names = FALSE)
+```
+
+```text
+          quantity estimate      se
+      Fitted shift  0.01125 0.00032
+ 98th minus median  0.06153 0.00372
+```
+
+The fitted shift is positive and precise. It still misses much of the upper-tail effect. The difference between the two percentiles is 0.06153 log units, about 16.5 standard errors from the flat model’s prediction. **For this lead, examine a model that can move the upper tail separately.** The [HbA1c mixture fit](recipes/hidden-subgroup.html#fit-stage-2) tests whether a membership change can help explain that shape. For a lead with small residuals throughout its profile, a shift can be an adequate summary.
+
+The recipes apply these same steps to other designs. With a full scan, `gmoq::param_gwas_from_file()` fits the chosen $W$ to each SNP. When columns are similar, the fitted curve can be well determined even while the separate parameter estimates are uncertain. Read the coefficients, their standard errors and the residuals together before interpreting the mechanism.
+
+## Source code and reference output
+
+- [Stage 1 estimand and implementation](https://github.com/gushamilton/GMoQ/blob/166635d49527e27f8a714247d551c17093e02a55/docs/ESTIMAND.md)
+- [Whitening, PCA and the exact sequential stopping rule](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/R/pca.R)
+- [Released parallel-analysis results](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/06_traits/moments/pca_parallel.csv)
+- [Stage 2 package and supported weight builders](https://github.com/gushamilton/GMoQ/tree/166635d49527e27f8a714247d551c17093e02a55/stage2)

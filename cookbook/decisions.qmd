@@ -1,0 +1,154 @@
+---
+title: "How to choose a Stage 2 model"
+slug: decisions
+basepath: "."
+decisionpage: true
+example: "Decision guide"
+summary: "Use the quantile effects to test a model you already have, or try and detect the presence (or absence) of non-additive effects and then work out which models are worth fitting."
+---
+
+## Choose your route {#choose-route}
+
+```{=html}
+<figure class="decision-flow" aria-labelledby="route-question">
+  <div class="flow-question" id="route-question">Did you specify a model before seeing the genetic results?</div>
+  <div class="flow-paths">
+    <div class="flow-path">
+      <h3>Yes, I have a prior model</h3>
+      <ol>
+        <li><a href="#stage-one">Run Stage 1</a><small>Estimate the quantile effects and their covariance.</small></li>
+        <li><a href="#prior-model">Fit the specified model in Stage 2</a><small>Estimate its parameters from the Stage 1 profiles.</small></li>
+      </ol>
+    </div>
+    <div class="flow-path exploratory">
+      <h3>I’m unsure which model fits</h3>
+      <ol>
+        <li><a href="#stage-one">Run Stage 1</a><small>Use the same quantile GWAS first stage.</small></li>
+        <li><a href="#read-pcs">Run PCA and retain supported PCs</a><small>Inspect loadings and the lead SNPs that express each pattern.</small></li>
+        <li><a href="#match-clues">Shortlist models and fit Stage 2</a><small>Match the genetic patterns to the phenotype and its measurement, and try to find coherent patterns in the function of genes near the hits.</small></li>
+      </ol>
+    </div>
+  </div>
+  <div class="flow-end"><a href="#compare-models">Check the predicted profiles against the data</a></div>
+</figure>
+```
+
+## What both routes need from Stage 1 {#stage-one}
+
+First inspect the phenotype on its recorded scale. Plot the distribution, mark the quantiles and count how many observations are zero, at a reporting limit or missing. An assay value recorded as “below 0.35” tells you the concentration was below a known limit. A blank without a reason could mean the sample was never assayed. Recover the laboratory flags and read any outcome-specific documentation before treating a blank as a censored observation. If the existing Stage 1 scan dropped known below-limit participants, including them requires rerunning Stage 1. If their status cannot be recovered, state that the available profiles describe measured participants.
+
+Run the quantile GWAS on the intended sample. Keep the per-allele slopes at each quantile, their cross-quantile sampling covariance, the effect allele and the baseline quantiles on the same scale. These are the inputs for either route. When many people share the floor or zero, several requested percentiles can represent exactly the same observation. Preserve those people when defining population ranks. Use the informative interior levels, and subset the covariance on both axes, when fitting the continuous part of the model. [Stage 1 worked example](methods.html#read-the-stage-1-profile)
+
+### If you already have a model {#prior-model}
+
+Suppose an assay has a documented lower limit and your question is whether an allele shifts the latent concentration. Specify the limit, the latent distribution and the location effect. Run Stage 1 with the flagged observations retained at the floor, build the censoring model’s weights on the interior quantiles, then estimate the allelic shift in Stage 2. **You can go directly from Stage 1 to this fit.** Plot the observed and fitted effects for representative leads. A systematic residual, such as a missed upper tail at several loci, is a reason to explore an extension and report it as a follow-up. [Tobit recipe](recipes/tobit.html) · [Stage 2 projection](methods.html#project-onto-a-stage-2-model)
+
+## If you are unsure, read the PCs and the lead profiles together {#read-pcs}
+
+1. **Decide how many directions you can detect.** Collect approximately independent lead SNPs through pruning and thresholding, align their alleles, and whiten the profiles using the Stage 1 covariance so that correlated sampling error is accounted for. The paper applies uncentred PCA to unit-length whitened profiles. Sequential parallel analysis asks whether each additional PC explains more than expected after the preceding PCs and noise. Stop at the first unsupported component. If none pass, the lead set gives too little evidence to choose a shape from PCA. If one passes, inspect its shape. Even one common direction can rise across percentiles. [Run PCA and read the two-versus-three-PC output](methods.html#use-pca-to-choose-a-model)
+2. **Extract two different things.** A **loading curve** shows where a shared direction acts across the percentiles. Map it back from whitened coordinates to phenotype units. A **lead score** shows how strongly, and in which direction, one SNP’s profile aligns with that PC. Take several independent leads from each end of a retained score and a lead near zero with a comparable mean-effect signal. Plot their original, signed quantile effects with standard errors. A PC can mix location, spread and subgroup effects, and reversing its sign reverses all its scores together. [Extract the retained loading curves](methods.html#from-pc-count-to-a-biological-hypothesis)
+3. **Ask whether the pattern repeats.** One unusual SNP points you towards a locus-specific follow-up. If unrelated leads show the same tail or shoulder, look for a feature of the phenotype that could explain it, or check whether the set of genes is associated with a known related trait or disease that could be impacting the trait distribution. For a marginal PC, repeat the analysis leaving out the strongest locus and check sensitivity to lead selection. A smaller sample or a noisier tail can hide an otherwise real direction.
+
+<details class="pc-shortlist">
+<summary>Select leads with contrasting PC scores in R</summary>
+
+From the paper repository root, read the retained loadings for log HbA1c. Choose three example leads with similar mean-effect strength (absolute mean-effect *z* between 8 and 12 here). Use the third PC because the parallel analysis for this arm retained three. For a trait with fewer supported directions, choose a retained one.
+
+```r
+library(data.table)
+folder <- "results/06_traits/moments"
+rank_table <- fread(file.path(folder, "pca_parallel.csv"))[arm == "log_hba1c"]
+k <- unique(rank_table$n_components)
+loadings <- fread(file.path(folder, "pca_loadings.csv"))[arm == "log_hba1c" & pc <= k]
+leads <- fread(file.path(folder, "lead_moments.csv"))[arm == "log_hba1c"]
+similar <- leads[abs(delta_mu_z) >= 8 & abs(delta_mu_z) < 12]
+example_rows <- c(which.min(similar$pc3_score), which.min(abs(similar$pc3_score)),
+                  which.max(similar$pc3_score))
+print(as.data.frame(similar[example_rows, .(snp_id, allele = effect_allele,
+      mean_z = round(delta_mu_z, 1), PC3 = round(pc3_score, 3))]), row.names = FALSE)
+```
+
+```text
+    snp_id allele mean_z    PC3
+ rs3842727      G    8.4 -0.240
+   rs36576      C    9.5 -0.002
+ rs6077396      G    9.5  0.280
+```
+
+Plot the third loading in one panel and the observed quantile effects for the three selected SNPs in another. Keep the raw slopes in log-HbA1c units so their magnitudes remain interpretable.
+
+```r
+source("R/load.R")
+tau <- tau_grid()
+released <- fread("results/01_data/lead_profiles/lead_profiles.csv")
+scan <- lead_set_matrix(released, "log_hba1c_A_deltamu", tau)
+ids <- similar$snp_id[example_rows]
+idx <- match(ids, scan$meta$snp_id)
+stopifnot(!anyNA(idx))
+
+pc3 <- loadings[pc == 3][order(tau)]
+colours <- c("#24675d", "#78623b", "#9b493a")
+old_par <- par(mfrow = c(1, 2))
+plot(100 * pc3$tau, pc3$loading_tau, type = "l",
+     xlab = "HbA1c percentile", ylab = "PC3 loading")
+matplot(100 * tau, t(scan$B[idx, , drop = FALSE]), type = "l",
+        col = colours, lty = 1, xlab = "HbA1c percentile", ylab = "Per-allele effect")
+legend("topleft", legend = ids, col = colours, lty = 1, bty = "n", cex = 0.75)
+par(old_par)
+```
+
+The first and third leads point in opposite directions along PC3. The middle SNP barely projects onto PC3 despite its clear mean association. These are unit-profile scores, so use the original slopes and their covariance to assess the size and precision of a difference. [Loadings and per-lead scores](https://github.com/gushamilton/gmoq-paper-code/tree/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/06_traits/moments)
+
+</details>
+
+### A worked decision with HbA1c
+
+The log-HbA1c distribution has a long upper tail. Across 472 leads, parallel analysis retained three PCs. In the paper’s archived results, PC3 accounted for **1.544%** of whitened shape variation, just above its **1.524%** null threshold. This tells us to inspect a third pattern. It leaves open whether that pattern is a subgroup, a change in spread, or something else.
+
+```{=html}
+<div class="decision-plots">
+<figure class="scientific-figure"><img src="figures/hidden-subgroup-loadings.svg" alt="Three retained HbA1c loading curves mapped back onto the quantile scale." loading="lazy"><figcaption><strong>Across loci.</strong> The three loadings describe shared directions. An individual SNP can contribute to several at once.</figcaption></figure>
+<figure class="scientific-figure"><img src="figures/hidden-subgroup-profiles.svg" alt="The TCF7L2 effect rises sharply in the high HbA1c percentiles while the comparison FN3KRP profile is much flatter." loading="lazy"><figcaption><strong>At two leads.</strong> The authors matched these variants on mean-effect strength. Shading gives pointwise 95% intervals.</figcaption></figure>
+</div>
+```
+
+At *TCF7L2* (rs7903146), the T allele raised the median by **0.0068** log units and the 98th percentile by **0.0683**. At *FN3KRP* (rs1046917), the corresponding A-allele effects were **0.0091** and **0.0073**. That contrast motivates a model in which some alleles act preferentially on a smaller high-HbA1c group. The authors fitted a mixture without using diagnoses, then checked the membership effects against diabetes associations. Excluding people with recorded diabetes left two detectable PCs, in a different sample and lead set. [Hidden-subgroup recipe and released profiles](recipes/hidden-subgroup.html)
+
+## Match the phenotype and the lead patterns {#match-clues}
+
+Read across the rows that describe your data. More than one row may apply to the same phenotype.
+
+::: {.model-clues}
+
+| What you observe in the phenotype | What to look for at lead SNPs | What to fit or check |
+|---|---|---|
+| A smooth distribution with one peak | Most profiles are nearly horizontal on the chosen scale. | Start with a [location shift](methods.html#project-onto-a-stage-2-model). Inspect the lower- and upper-tail residuals. |
+| Many genuine zeros, followed by a continuous positive range | Some leads predict whether the outcome is positive. Others chiefly move the positive amounts. | Try a [hurdle model](recipes/hurdle.html). Compare the two fitted effects with associations for any occurrence and for amount among positives. |
+| A spike at a reporting limit, or missing results flagged as below detection | Several population quantiles coincide at the limit. Their apparent repetition can dominate a loading curve. | Try [censoring/Tobit](recipes/tobit.html). Identify the limit from the assay, retain flagged participants, and test sensitivity to the first interior quantiles. |
+| Two peaks, or one broad peak with a shoulder | Certain leads move mostly the lower or the upper region. Others peak in the transition between them. | Fit a [mixture distribution](recipes/normal-mixture.html). Check that the components reproduce the peaks and the density between them. Compare with subgroup GWAS if labels exist. |
+| A wide single peak, with substantial overlap on either side | Some leads move opposite tails apart or together. A shift plus a change in spread can tilt a profile even if both tails move upwards. | Compare a shift with [location and variance effects](recipes/variance-qtl.html). If a measured exposure could modify the effect, test genotype × exposure directly. A wide peak alone gives little reason to infer a subgroup. |
+| A positive trait with a long right tail | Effects grow with the baseline quantile across many leads. If a raw-scale change is proportional, its log-scale profile should be roughly flat. | Compare a raw shift and a [proportional or log-normal model](recipes/log-normal.html). Inspect which leads retain an upper-tail residual. |
+| One peak with a small excess of high values | A subset of leads has a sharp upper-tail effect even after accounting for shift and spread. Other leads with comparable mean effects stay flat. | Investigate a [minority subgroup](recipes/hidden-subgroup.html). Compare with a skewed single distribution and check inferred membership effects against an external diagnosis or exposure. |
+| An unusual profile concentrated at one locus | A curved profile persists when neighbouring leads in LD are removed. If genotypes are available, the heterozygote mean may depart from the midpoint of the two homozygote means. | Consider [SNP-level dominance](recipes/dominance.html). Check all three genotype means and fit an explicit dominance term alongside dosage. |
+
+:::
+
+## When competing models fit equally well {#compare-models}
+
+Fit the candidates to **the same lead, allele, phenotype scale and informative quantiles**, using the matching covariance. Overlay the predicted and observed curves. Where the fits differ, ask whether the data there are precise enough to distinguish them. Use a covariance-aware lack-of-fit test and inspect the residuals. Adjacent tail estimates can all miss in the same direction because their errors are correlated.
+
+**BMI illustrates how close the predictions can be.** On the paper’s fitted log-normal BMI baseline, a raw additive shift and a proportional effect have a cosine of **0.981** in the noise-whitened metric, an angle of only **11.1°**. With enough precision some leads can distinguish them. At a lead where both curves fit within uncertainty, the data support both descriptions. Adding both columns can give an accurate fitted curve with imprecise individual coefficients. Check their standard errors, and look for a measurement or subgroup comparison on which the explanations predict different results. [BMI model comparison](recipes/log-normal.html) · [Released pairwise angles](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/05_bmi/model_profiles/angles_pairwise.csv)
+
+## When two mechanisms operate together {#combined-models}
+
+**Testosterone is both a population mixture and a censored measurement.** Pooling women and men yields two peaks. The sex composition explains why a variant can shift one peak more than the other. The assay adds a second mechanism. **37,037 women (15.7%)** had a concentration below **0.35 nmol/L**. Dropping those women changes who contributes to the lower component. A mixture captures the two groups, while incorporating the reporting rule allows the analysis to retain women below the limit.
+
+The paper retained flagged measurements at the floor in Stage 1 and fitted the sex-blind mixture on uncensored population quantiles in Stage 2. The female-only exact Tobit analysis provided a check using known sex. Across the same 97 female lead variants, regress each set of estimated effects on the exact female Tobit estimates through the origin. A slope of one indicates agreement in effect magnitude.
+
+| Analysis | Slope against exact female Tobit |
+|---|---:|
+| Female-only ordinary regression after dropping below-limit values | 0.578 |
+| Female-only G-MoQ accounting for censoring | 0.992 |
+| Pooled G-MoQ mixture accounting for censoring, lower-component effect | 1.002 |
+
+For a new trait with a similar pattern, write down both the process that produces the phenotype and the rule that determines what gets recorded. Build Stage 2 weights for the resulting observed distribution. Combining two independent fits after the fact would miss the way a floor changes the observed mixture. [Mixture recipe](recipes/normal-mixture.html) · [Censoring recipe](recipes/tobit.html) · [Per-variant reference estimates](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/03_testosterone/censoring_tobit/testo_tobit_gmoq_results.csv)

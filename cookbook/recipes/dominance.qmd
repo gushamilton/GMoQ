@@ -1,0 +1,153 @@
+---
+title: "SNP-level dominance"
+slug: "dominance"
+basepath: ".."
+recipe: true
+order: 7
+family: "Inheritance"
+example: "Bilirubin"
+summary: "Use a lead variant’s quantile profile to investigate deviation from an additive genotype effect."
+keywords: "UGT1A1 recessive dominance heterozygote bilirubin quadratic SNP"
+---
+
+## The statistical model
+
+Blood bilirubin varies widely. Most people have values near the middle of the distribution, while a smaller number have much higher values. One possible explanation for part of that upper tail is an inherited difference that becomes most apparent when someone carries two copies of an allele. A single peak in the population histogram can hide differences between the three genotype groups.
+
+Imagine a biomarker that averages **10 units** in people with zero copies and **18 units** in people with two copies. If each copy adds the same amount, the one-copy group should average **14 units**, halfway between 10 and 18. Suppose its observed mean is **12**. The first copy adds 2 units and the second adds 6. Geneticists call the departure of the one-copy mean from the midpoint a *dominance deviation*. Here it is $12-14=-2$ units. These illustrative numbers define the question we can ask of a real locus.
+
+For bilirubin, the study asked this question on the **natural-log scale**, adjusting for age, sex and ancestry. If $m_0,m_1,m_2$ are the three adjusted genotype means, the paper's regression is
+
+$$E[Y\mid G,X]=\alpha+aG+h(G-1)^2+X\gamma.$$
+
+Here $G$ counts copies of the bilirubin-raising allele. The term $(G-1)^2$ equals one in both homozygotes and zero in heterozygotes. Consequently $h=(m_0+m_2)/2-m_1$ and $a=(m_2-m_0)/2$. The worked example above gives $h=+2$. Keep track of this sign when moving from the regression coefficient back to the heterozygote's position.
+
+G-MoQ supplies a way to look for candidate loci before fitting that regression. If two-copy carriers contribute disproportionately to high bilirubin, a variant's estimated effect can be considerably larger near the top of the pooled distribution than near its middle.
+
+## Place the quantiles
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/dominance-distribution.svg" alt="UK Biobank pooled log total bilirubin. The density line connects the released Stage 1 kernel estimates at the 45 empirical quantiles, spanning the 2nd to 98th percentile. The rug shows where those quantiles fall on the measured scale." loading="lazy"><figcaption>UK Biobank pooled log total bilirubin. The density line connects the released Stage 1 kernel estimates at the 45 empirical quantiles, spanning the 2nd to 98th percentile. The rug shows where those quantiles fall on the measured scale.</figcaption></figure>
+```
+
+Place the 45 quantiles on the pooled log-bilirubin distribution analysed in Stage 1. In the released baseline, the 2nd percentile is 1.445, the median is 2.089 and the 98th percentile is 3.112 on the natural-log scale. The grid measures whether an allele moves the dense centre and the sparser upper tail by different amounts. Genotype classes can overlap at every quantile.
+
+## Read the genetic profiles
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/dominance-profiles.svg" alt="Top, empirical PC1 and PC2 loadings for log bilirubin, mapped from whitened space back to quantile units. Bottom, observed Stage 1 effects per trait-increasing allele for rs11683974 (T, UGT1A region) and rs4149056 (C, SLCO1B1). The UGT1A-region lead has a steeper upper-tail profile. The dominance association reported in Table 1 was tested separately in participant data." loading="lazy"><figcaption>Top, empirical PC1 and PC2 loadings for log bilirubin, mapped from whitened space back to quantile units. Bottom, observed Stage 1 effects per trait-increasing allele for rs11683974 (T, UGT1A region) and rs4149056 (C, SLCO1B1). The UGT1A-region lead has a steeper upper-tail profile. The dominance association reported in Table 1 was tested separately in participant data.</figcaption></figure>
+```
+
+Across the 183 bilirubin leads, the first empirical loading rises gradually across quantiles. The second puts opposite signs on the lower and upper quantiles. Compare the two SNPs beneath the loading curves. The UGT1A-region lead rs11683974 has a steep upper-tail rise. The effect of rs4149056 at SLCO1B1 varies much less. Both affect average bilirubin, but the upper tail distinguishes them.
+
+## Fit Stage 2
+
+**Check the input.** Open R at the root of the paper-code checkout with `data.table` and `yaml` installed. Each row of `B` holds one allele-aligned SNP profile. The covariance release includes the mean matrix used to put the profiles on a common noise scale.
+
+```r
+source("R/load.R")
+tau <- tau_grid()
+profiles <- data.table::fread("results/01_data/lead_profiles/lead_profiles.csv")
+leads <- lead_set_matrix(profiles, "log_bilirubin_total_A_deltamu", tau)
+sigma <- p05_sigma0(leads$source, tau)
+cat(nrow(leads$B), "lead SNPs across", ncol(leads$B), "quantiles\n")
+```
+
+```text
+183 lead SNPs across 45 quantiles
+```
+
+A different number of leads can indicate that a different clumping rule selected the SNPs. Use the same lead set for fitting the components and interpreting how many the data support.
+
+**Decide how many directions to carry forward.** Whiten the profiles using the mean covariance matrix. The paper's helpers then rescale each row to unit length when learning the directions. [G-MoQ 101](../methods.html#use-pca-to-choose-a-model) explains the sequential parallel analysis.
+
+```r
+frame <- whiten_frame(sigma[["mean"]])
+Y <- sweep(leads$B %*% t(frame$to_white), 1,
+           sqrt(leads$meta$d_resid), "*")
+pca <- pca_unit(Y)
+pa <- parallel_analysis(Y, draws = 300, seed = 20260923)
+pa$n_components
+```
+
+```text
+[1] 2
+```
+
+What earned PC2 its place? Inspect the published comparison for the first three PCs. Each row asks whether the next component accounts for more of the variation than expected from sampling noise after allowing for the preceding components.
+
+```r
+reference <- data.table::fread("results/06_traits/moments/pca_parallel.csv")
+rows <- reference[arm == "log_bilirubin_total" & component_tested <= 3,
+                  .(PC = component_tested, observed = observed_pct,
+                    null95 = null_p95_pct, p = p_exceeds_null)]
+print(round(as.data.frame(rows), 3), row.names = FALSE)
+```
+
+```text
+ PC observed null95     p
+  1   58.159  4.972 0.003
+  2    3.753  2.273 0.003
+  3    1.987  2.084 0.262
+```
+
+Retain **two PCs** for the primary lead set. PC2's 3.753% exceeds the 2.273% simulated upper threshold under a one-direction model. Once two directions are allowed, PC3 falls within the simulated range ($P=0.262$), so stop there. Selection matters. With the stricter LD-clumping rule, 120 leads remained and PC2 narrowly fell below its threshold (2.604% versus 2.635%, $P=0.063$). For that set, carry forward one supported direction and report the two-PC result as specific to the primary analysis.
+
+**Choose a locus for genotype-level follow-up.** Orient PC2 towards an increasing quantile contrast, then score each SNP by projecting its original whitened profile. This preserves its magnitude and precision. Print the score beside two of the observed slopes so you can see which part of the distribution drives it.
+
+```r
+pc2 <- pca$vectors[, 2]
+tilt <- frame$to_white %*% qnorm(tau)
+if (sum(pc2 * tilt) < 0) pc2 <- -pc2
+scores <- drop(Y %*% pc2)
+
+i <- match(c("rs11683974", "rs4149056"), leads$meta$snp_id)
+out <- data.frame(
+  SNP = leads$meta$snp_id[i],
+  allele = leads$meta$effect_allele[i],
+  median = round(leads$B[i, which.min(abs(tau - 0.50))], 3),
+  upper98 = round(leads$B[i, which.min(abs(tau - 0.98))], 3),
+  PC2 = round(scores[i], 1)
+)
+print(out, row.names = FALSE)
+```
+
+```text
+        SNP allele median upper98   PC2
+ rs11683974      T  0.184   0.723  48.5
+  rs4149056      C  0.068   0.088 -10.3
+```
+
+Prioritise **rs11683974** for the one-locus demonstration. Its per-T-allele effect rises from 0.184 at the median to 0.723 log units at the 98th percentile. Together with its positive PC2 projection, this motivates checking whether T/T homozygotes disproportionately contribute to high values. The smaller contrast at SLCO1B1 makes it a useful comparison. PC2 is a score in the learnt direction. Its size alone gives neither a dominance coefficient nor a formal locus-specific test of dominance.
+
+**Estimate the one-copy deviation.** First check the sign on the illustrative biomarker from the opening. The three group means are exactly 10, 12 and 18. The model estimates their midpoint difference using all nine example observations.
+
+```r
+g <- rep(0:2, each = 3)
+y <- rep(c(10, 12, 18), each = 3) + rep(c(-1, 0, 1), times = 3)
+toy <- lm(y ~ g + I((g - 1)^2))
+unname(round(coef(toy)[3], 2))
+```
+
+```text
+[1] 2
+```
+
+Here the fitted $h=+2$ means that the one-copy group is **2 units below** the midpoint. For a real lead, the following chunk needs participant-level data. Here `people` holds log bilirubin and the imputed dosage `g` of the aligned allele, plus age, sex and ancestry PCs. The quadratic term interpolates between the genotype classes. The paper used HC0 standard errors and 439,432 participants in this validation.
+
+```r
+people$homozygosity <- (people$g - 1)^2
+terms <- c("g", "homozygosity", "age", "sex", paste0("PC", 1:10))
+fit <- lm(reformulate(terms, response = "log_bilirubin"), data = people)
+h <- unname(coef(fit)["homozygosity"])
+se <- sqrt(sandwich::vcovHC(fit, type = "HC0")["homozygosity", "homozygosity"])
+data.frame(h = h, lo95 = h - qnorm(.975) * se, hi95 = h + qnorm(.975) * se)
+```
+
+Read the confidence interval on the log-bilirubin scale. An interval wholly above zero supports a heterozygote mean below the midpoint. One wholly below zero supports the reverse. An interval spanning zero leaves an additive mean compatible with the data. The public release provides the profile scores above. In the manuscript’s participant-level validation across 183 leads, PC2 correlated with dominance deviation ($r=0.59$, $P=3.0\times10^{-18}$), with the recessive UGT1A1 region and the more additive SLCO1B1 locus illustrating the difference. The per-SNP regression coefficient and interval require the individual data.
+
+## Sources
+
+- Hamilton et al., *Dissecting complex genetic effects and phenotype scale with the Genomic Method of Quantiles*, manuscript v7.2, Table 1 and trait-survey methods.
+- [Released baseline quantiles](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/01_data/baseline_quantiles/baseline_quantiles.csv) · [Allele-aligned profiles and covariance matrices](https://github.com/gushamilton/gmoq-paper-code/tree/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/01_data/lead_profiles)
+- [Whitening and PCA routines](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/R/pca.R) · [Reported loadings and parallel analysis](https://github.com/gushamilton/gmoq-paper-code/tree/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/06_traits/moments)

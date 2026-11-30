@@ -1,0 +1,164 @@
+---
+title: "Log-normal effects"
+slug: "log-normal"
+basepath: ".."
+recipe: true
+order: 2
+family: "Scale & variance"
+example: "Body mass index"
+summary: "Distinguish a raw shift from a proportional change in a right-skewed trait."
+keywords: "BMI FTO log scale shifted log-normal"
+---
+
+## The statistical model
+
+Some measurements have a long right tail. Most people have values near the middle, while a smaller number have much higher values. BMI is one example. Its upper tail in UK Biobank extends further above the median than the lower tail extends below it. For measurements like these, a percentage change can be more interpretable than a fixed change in units. An increase of 10% adds 2 kg/m² at a BMI of 20 and 4 kg/m² at a BMI of 40.
+
+A positive measurement has a **log-normal distribution** if its natural logarithm follows a normal distribution. In this model, moving the centre of the log distribution multiplies every percentile on the original scale by the same factor. Increasing the standard deviation on the log scale moves the lower and upper percentiles apart while keeping the median fixed.
+
+A **shifted log-normal** adds an offset $c$. Write $Y=c+\exp(m+sZ)$, where $Z$ is standard normal and $s>0$. The median is $c+\exp(m)$, and the multiplicative changes apply to the amount above $c$. Setting $c=0$ recovers the ordinary log-normal. The offset is a fitted feature of a working distribution. Its biological interpretation would require separate evidence.
+
+## Place the quantiles
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/log-normal-distribution.svg" alt="The log-normal curve was fitted to UK Biobank BMI (461,320 participants). The 45 ticks mark the observed raw-scale quantiles. The dots are the released kernel density estimates at those values." loading="lazy"><figcaption>The log-normal curve was fitted to UK Biobank BMI (461,320 participants). The 45 ticks mark the observed raw-scale quantiles. The dots are the released kernel density estimates at those values.</figcaption></figure>
+```
+
+The paper fitted the ordinary log-normal to 45 Stage 1 BMI quantiles from 461,320 participants. The observed 2nd percentile, median and 98th percentile were **19.84, 26.72 and 39.75 kg/m²**. The corresponding fitted values were 19.27, 26.98 and 37.76. The largest discrepancy of these three is in the upper tail, precisely where proportional effects are easiest to see. Allowing a fitted offset improved the match to the observed quantiles in the paper's per-lead model comparison.
+
+## Read the genetic profiles
+
+Now ask how a genetic variant moves the distribution. An allele could add a fixed amount to BMI, multiply the amount above the offset, or change the spread. The same mean change can arise from different combinations of the three effects. Write $z_\tau=\Phi^{-1}(\tau)$ and $X_\tau=\exp(m+s z_\tau)$. Differentiating the fitted quantile $c+X_\tau$ gives three columns for Stage 2.
+
+| Per-allele change | Quantile response | What to look for on the raw scale |
+|---|---|---|
+| Raw shift in $c$ | $1$ | The same effect at every percentile |
+| Log-location change in $m$ | $X_\tau$ | An effect that grows with the phenotype above the offset |
+| Log-SD change in $s$ | $X_\tau z_\tau$ | Opposite signs in the two tails, with larger changes in the upper tail |
+
+If every SNP acts proportionally, all true profiles follow a single shape, giving one signal dimension. Different ratios of raw and proportional effects across loci can yield a second. The UK Biobank raw-BMI analysis retained **two** components across 639 lead variants. In the sequential comparison, PC2 accounted for 1.945% of variation, above its 1.786% simulated upper threshold. PC3 accounted for 1.719%, below its 1.761% threshold. Stop at two for this lead set. [G-MoQ 101](../methods.html) walks through how to generate and read this output. The second direction describes differences among loci. Its biological interpretation depends on which parameter profiles fit and how precisely they can be distinguished.
+
+```{=html}
+<figure class="scientific-figure"><img src="../figures/log-normal-profiles.svg" alt="At each log-BMI percentile, the line shows the median across the 639 UK Biobank lead variants. Each profile was divided by its own average quantile effect, as in Figure 4c. The band spans the middle half of the leads. A purely proportional raw-BMI effect is flat on this scale." loading="lazy"><figcaption>At each log-BMI percentile, the line shows the median across the 639 UK Biobank lead variants. Each profile was divided by its own average quantile effect, as in Figure 4c. The band spans the middle half of the leads. A purely proportional raw-BMI effect is flat on this scale.</figcaption></figure>
+```
+
+On log BMI, the pointwise median of the normalised lead profiles rose from 0.58 times the mean effect at the 2nd percentile to 1.63 times at the 98th. A pure proportional effect about zero would be flat after logging. At a single lead, the evidence can be ambiguous. For the ordinary log-normal baseline, the raw-shift and proportional profiles were only 11.1° apart after noise whitening.
+
+## Fit Stage 2
+
+Start R in a local copy of **gmoq-paper-code**. The released lead profiles contain 45 effect estimates per variant and the residual dosage sum of squares, $d$. Read the empirical BMI quantiles and select rs1421085 at *FTO*, oriented to the BMI-increasing C allele.
+
+```r
+source("R/load.R")                         # loads data.table and the paper helpers
+source("analysis/05_bmi/bmi_common.R")
+
+tau <- tau_grid()
+baseline <- read_result("01_data/baseline_quantiles", "baseline_quantiles")
+q_bmi <- stage1_quantiles(baseline, "bmi", tau)$q
+
+leads <- read_lead_set(read_lead_profiles(), "bmi_A_regenie", tau)
+i <- match("rs1421085", leads$meta$snp_id)
+stopifnot(!is.na(i))
+```
+
+**Does the shifted baseline describe the phenotype well enough?** Fit it to the 45 empirical quantiles. Inspect the optimiser’s return code and the maximum absolute difference between fitted and observed quantiles, measured in kg/m².
+
+```r
+baseline_fit <- fit_shifted_lognormal(q_bmi, tau)
+archived <- subset(read_result("05_bmi/model_scores", "baseline_fit"),
+                   trait == "bmi" & baseline == "quantile_lsq")
+diagnostic <- data.frame(
+  fit = c("local refit", "paper release"),
+  convergence = c(unname(baseline_fit["conv"]), archived$optim_convergence),
+  max_error = round(c(baseline_fit["max_abs_q_err"], archived$max_abs_q_err), 3)
+)
+print(diagnostic, row.names = FALSE)
+```
+
+Output from the cookbook refit alongside the archived fit:
+
+```text
+           fit convergence max_error
+   local refit           0     0.324
+ paper release          10     0.324
+```
+
+Both runs have a maximum error of about 0.32 kg/m². The local optimiser reported convergence (code 0). The paper’s run returned code 10, which can occur when its Nelder–Mead simplex degenerates. The local code can vary across R builds. If you see a nonzero code, check whether another solver started elsewhere reaches the same quantiles. Here a second least-squares fit starts with an offset of 10 kg/m².
+
+```r
+z <- qnorm(tau)
+crosscheck <- nls(
+  q_bmi ~ offset + exp(m + s * z),
+  start = list(offset = 10, m = log(median(q_bmi) - 10), s = 0.30)
+)
+q_shifted <- baseline_fit["c"] + exp(baseline_fit["m"] + baseline_fit["s"] * z)
+ordinary <- subset(read_result("05_bmi/model_profiles", "baseline"),
+                   baseline == "lognormal")
+j <- c(1, which.min(abs(tau - 0.5)), length(tau))
+comparison <- data.frame(tau, observed = q_bmi, ordinary = ordinary$q_model,
+                         shifted = q_shifted, second_fit = fitted(crosscheck))
+print(round(comparison[j, ], 2), row.names = FALSE)
+```
+
+```text
+  tau observed ordinary shifted second_fit
+ 0.02    19.84    19.27   20.14      20.14
+ 0.50    26.72    26.98   26.67      26.67
+ 0.98    39.75    37.76   39.43      39.43
+```
+
+At the 98th percentile, allowing an offset brings the predicted BMI from 37.76 to 39.43 kg/m², close to the observed 39.75. The two shifted fits agree to the displayed precision. Proceed with the shifted baseline for this example. In a new trait, plot observed against fitted values across all levels. If different starts give materially different tail predictions, or both fits systematically miss the tail, resolve the baseline before interpreting a genetic spread effect there.
+
+**Which parameters does the allele change?** Build the three derivative columns and fit them jointly. The paper’s helper propagates the full chromosome-specific Stage 1 covariance, $\Sigma_0/d$, into their standard errors.
+
+```r
+W <- shifted_lognormal_weights(baseline_fit, tau)
+chr <- as.character(leads$meta$chr[i])
+sigma0 <- read_lead_sigma0("bmi", tau)[[chr]]
+fit <- project_profiles(leads$B[i, ], W, sigma0, leads$meta$d_resid[i])
+
+estimates <- data.frame(
+  parameter = c("raw shift", "log location", "log SD"),
+  estimate = round(as.numeric(fit$theta), 4),
+  se = round(sqrt(diag(fit$V[1, , ])), 4)
+)
+print(estimates, row.names = FALSE)
+```
+
+```text
+    parameter estimate     se
+    raw shift   0.3609 0.1053
+ log location  -0.0039 0.0082
+       log SD   0.0142 0.0027
+```
+
+For each BMI-increasing C allele at *FTO*, the fitted raw shift is about 0.36 kg/m². The estimate for log SD is positive and more than five standard errors from zero, supporting a widening of the log distribution in this model. The log-location estimate is smaller than its standard error in magnitude. This fit gives little leverage for assigning a distinct proportional effect to this SNP.
+
+**Would a simpler model describe the same SNP?** Read the scores for the candidate models, fitted to the same 45 slopes. Smaller $Q$ means the model leaves less of the profile unexplained in the noise-weighted metric. The paper’s AIC-like score adds a penalty of two per fitted parameter.
+
+```r
+scores <- read_result("05_bmi/model_scores", "lead_scores")
+models <- subset(scores, snp_id == "rs1421085" & scale == "raw" & set == "primary",
+                 select = c(model, rank, Q_full, AIC))
+models[c("Q_full", "AIC")] <- round(models[c("Q_full", "AIC")], 1)
+print(models[order(models$AIC), ], row.names = FALSE)
+```
+
+```text
+                  model rank Q_full   AIC
+ shifted_lognormal_full    3   38.7  44.7
+          logscale_vqtl    2   57.3  61.3
+       three_components    3   57.4  63.4
+                   both    2   90.8  94.8
+                shifted    1  166.5 168.5
+           log_additive    1  410.0 412.0
+               additive    1  762.0 764.0
+```
+
+The three-parameter fit has the lowest penalised score for this lead. Even the two-parameter model that allows log-location and log-SD changes leaves a larger residual. For this SNP, carry the shifted log-normal forward as the best description among these candidates and report the uncertainty on its individual parameters. With near-tied scores, retain both candidate explanations and inspect where their fitted curves differ. The two PCs in the BMI survey count reproducible directions **across loci**. The three coefficients above describe a prespecified distribution for **one locus**.
+
+## Sources
+
+- [Raw BMI quantiles and fitted log-normal baseline](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/results/05_bmi/model_profiles/baseline.csv)
+- [Figure 4 source data](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/paper_assets/fig4_bmi_models_source.csv) and [trait-specific component counts](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/paper_assets/tableS5_trait_survey_scale.csv)
+- [BMI model comparison and G-MoQ implementation](https://github.com/gushamilton/gmoq-paper-code/blob/031aae98736aeffd4ab1da8d457d2a9ac5c367bd/analysis/05_bmi/02_model_scores.R)

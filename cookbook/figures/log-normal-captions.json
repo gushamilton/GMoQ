@@ -1,0 +1,4 @@
+{
+  "distribution": "The log-normal curve was fitted to UK Biobank BMI (461,320 participants). The 45 ticks mark the observed raw-scale quantiles. The dots are the released kernel density estimates at those values.",
+  "profiles": "At each log-BMI percentile, the line shows the median across the 639 UK Biobank lead variants. Each profile was divided by its own average quantile effect, as in Figure 4c. The band spans the middle half of the leads. A purely proportional raw-BMI effect is flat on this scale."
+}

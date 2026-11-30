@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$pagetitle$ · G-MoQ Cookbook</title>
+<meta name="description" content="$summary$">
+<link rel="icon" href="$basepath$/assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="$basepath$/assets/book.css">
+<script defer src="$basepath$/assets/catalog.js"></script>
+<script defer src="$basepath$/assets/book.js"></script>
+</head>
+<body data-base="$basepath$" data-page="$slug$">
+<a href="#main" class="skip">Skip to content</a>
+<header class="masthead">
+  <div class="wrap topbar">
+    <a class="wordmark" href="$basepath$/index.html" aria-label="G-MoQ Cookbook home"><img src="$basepath$/assets/mark.svg" width="34" height="34" alt=""><b>G-MoQ</b><i></i><span>Cookbook</span></a>
+    <nav aria-label="Main navigation">
+      <a class="nav-item $if(homepage)$current$endif$" href="$basepath$/index.html#models">Model index</a>
+      <a class="nav-item $if(decisionpage)$current$endif$" href="$basepath$/decisions.html" $if(decisionpage)$aria-current="page"$endif$>Decision guide</a>
+      <a class="nav-item $if(methodpage)$current$endif$" href="$basepath$/methods.html">G-MoQ 101</a>
+      <a class="nav-item $if(sourcepage)$current$endif$" href="$basepath$/resources.html">Sources</a>
+    </nav>
+    <button type="button" class="search-open" aria-label="Search cookbook"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg><span>Search</span><kbd>/</kbd></button>
+  </div>
+</header>
+$if(homepage)$
+<main id="main">$body$</main>
+$else$
+<main id="main" class="wrap article-wrap">
+<div class="bread"><a href="$basepath$/index.html">Cookbook</a><span> / </span>$if(family)$<a href="$basepath$/index.html#models">Model recipes</a><span> / </span>$family$$else$$title$$endif$</div>
+<header class="page-intro">
+$if(example)$<div class="example"><i></i>$example$</div>$endif$
+<h1>$title$</h1><p>$summary$</p>
+</header>
+<div class="reading-layout">
+<article class="prose">$body$
+$if(recipe)$<div class="recipe-end"><a href="../index.html#models">← All model recipes</a><a class="next-recipe" hidden></a></div>$endif$
+</article>
+<aside class="page-nav"><div><h2>On this page</h2><nav aria-label="On this page">$table-of-contents$</nav>
+$if(recipe)$<a class="see-method" href="../methods.html">Read G-MoQ 101 <span>↗</span></a>$endif$
+</div></aside>
+</div>
+</main>
+$endif$
+<footer><div class="wrap foot"><a class="foot-brand" href="$basepath$/index.html"><img src="$basepath$/assets/mark.svg" width="25" height="25" alt=""> G-MoQ Cookbook</a><div><a href="$basepath$/methods.html">G-MoQ 101</a><a href="$basepath$/resources.html">Sources &amp; code</a><a href="https://github.com/gushamilton/GMoQ">GitHub ↗</a></div></div></footer>
+<dialog id="search-dialog" aria-labelledby="search-title"><div class="dialog-head"><h2 id="search-title">Search the cookbook</h2><button type="button" id="search-close" aria-label="Close search">×</button></div><label for="search-field">Model, phenotype or method</label><input id="search-field" type="search" autocomplete="off" placeholder="Try HbA1c, mixture or variance…"><div class="search-results" id="search-results" aria-live="polite"></div></dialog>
+</body></html>

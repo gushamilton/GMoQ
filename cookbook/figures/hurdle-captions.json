@@ -1,0 +1,4 @@
+{
+  "distribution": "Simulated hurdle phenotype, 24,000 observations. The model assigns 30% probability to zero and a log-normal distribution to positive measurements (log-location 0, log-SD 0.55). Each dot marks one of the 45 requested percentiles, including the 13 that coincide at zero.",
+  "profiles": "Analytic Stage 2 weight columns for the simulated hurdle model. Each line gives the local change in a positive quantile per unit change in one parameter, holding the other fixed. The shaded quantiles lie in the zero mass and are omitted from the continuous projection."
+}
