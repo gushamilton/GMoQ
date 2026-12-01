@@ -119,6 +119,12 @@ All fonts and images are local. DM Sans and STIX Two Text licences are in `asset
    placement, expected genetic profiles, the core analysis and how to interpret its output.
    Label simulated illustrations and quote the source of empirical results. R examples use
    fenced `r` blocks (not executable `{r}` chunks), followed where useful by `text` output.
+   Explain each project-specific function at its first use on the page: its purpose, the
+   arguments used, input structure and returned object. Distinguish installed-package functions
+   from sourced paper helpers; do not add tutorials for general R functions. Keep the fuller
+   PCA-to-hypothesis walkthrough in 101 and the decision guide, without adding it to every recipe.
+   Distinguish loading saved output from running a new analysis, particularly a subgroup GWAS,
+   and explain what a follow-up supports without treating it as independent replication.
 3. Add figures in `figures/` and update relative image paths, alt text and captions. Add an
    `assets/my-model-thumb.svg` if needed; otherwise the index uses its generic schematic.
 4. Render and run the checks above, then submit the source files. The `recipes/*.qmd` render

@@ -61,6 +61,8 @@ The lower panel compares G-MoQ estimates with an individual-level benchmark for 
 
 For a new censored scan, put below-limit observations at the assay floor before running Stage 1 on the full intended sample. The example below assumes the scan used the nine interior levels shown here, in this order, via `--taus 0.22,0.30,0.40,0.50,0.60,0.70,0.80,0.90,0.95`. This is an illustrative grid for 15.7% censoring. The two local input files and their metadata sidecars come from that same scan.
 
+`param_gwas_from_file()` is the installed `gmoq` package's file-based fitter. `stage1_file` supplies SNP quantile effects; `sigma0_file` supplies the matching pooled covariance; `W` supplies one model row per analysed quantile. `tau_cov_estimator = "ols"` chooses ordinary least squares. With the defaults `se_mode = "tau_cov"` and `cov_source = "pooled"`, standard errors use the full cross-quantile covariance divided by each SNP's `d_resid`. The result is a table with SNP identifiers, the named `latent_shift` estimate, `latent_shift_se` and test diagnostics. Parameter p-values are returned when the required reference information is available. The assertion below checks that the expected estimate and SE columns are present.
+
 ```r
 library(gmoq)
 

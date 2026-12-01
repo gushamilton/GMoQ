@@ -44,6 +44,8 @@ Across the 183 bilirubin leads, the first empirical loading rises gradually acro
 
 **Check the input.** Open R at the root of the paper-code checkout with `data.table` and `yaml` installed. Each row of `B` holds one allele-aligned SNP profile. The covariance release includes the mean matrix used to put the profiles on a common noise scale.
 
+`R/load.R` supplies three paper helpers used here. `tau_grid()` returns the default 45 probability levels from 0.02 to 0.98. `lead_set_matrix(profiles, "log_bilirubin_total_A_deltamu", tau)` selects the named lead set and returns `B` (SNP-by-quantile effects in grid order), `meta` (matching identifiers, alleles and `d_resid`) and `source` (the scan name). `p05_sigma0(leads$source, tau)` reads its pooled covariance matrices with both axes in that order, returning a list indexed by chromosome plus `"mean"` for the PCA frame. These helpers come from the paper checkout, rather than the installed `gmoq` package.
+
 ```r
 source("R/load.R")
 tau <- tau_grid()
@@ -60,6 +62,10 @@ cat(nrow(leads$B), "lead SNPs across", ncol(leads$B), "quantiles\n")
 A different number of leads can indicate that a different clumping rule selected the SNPs. Use the same lead set for fitting the components and interpreting how many the data support.
 
 **Decide how many directions to carry forward.** Whiten the profiles using the mean covariance matrix. The paper's helpers then rescale each row to unit length when learning the directions. [G-MoQ 101](../methods.html#use-pca-to-choose-a-model) explains the sequential parallel analysis.
+
+- `whiten_frame(sigma[["mean"]])` takes the common quantile covariance and returns `to_white` for noise-standardising profiles, `to_tau` for mapping loadings back, and `rank`. Its default relative eigenvalue cutoff `tol = 1e-10` excludes negligible covariance directions. The multiplication by `sqrt(d_resid)` below completes each SNP's noise scaling.
+- `pca_unit(Y)` takes the whitened SNP-by-direction matrix and performs PCA after scaling each row to unit length. The defaults are uncentred, equally weighted PCA. It returns `vectors` (loading directions), `scores` (unit-profile projections), `pct` (percentages of variation), eigenvalues and original row lengths.
+- `parallel_analysis(Y, draws = 300, seed = 20260923)` takes the same profiles **before** unit normalisation. `draws` controls simulations per candidate rank and `seed` makes them reproducible. With default `alpha = 0.05` and `k_max = 4`, it tests the next PC after rank 0 through rank 4 and returns `table` plus `n_components`, the count before the first unsupported PC. Inspect that table to see where the decision comes from.
 
 ```r
 frame <- whiten_frame(sigma[["mean"]])
@@ -93,7 +99,7 @@ print(round(as.data.frame(rows), 3), row.names = FALSE)
 
 Retain **two PCs** for the primary lead set. PC2's 3.753% exceeds the 2.273% simulated upper threshold under a one-direction model. Once two directions are allowed, PC3 falls within the simulated range ($P=0.262$), so stop there. Selection matters. With the stricter LD-clumping rule, 120 leads remained and PC2 narrowly fell below its threshold (2.604% versus 2.635%, $P=0.063$). For that set, carry forward one supported direction and report the two-PC result as specific to the primary analysis.
 
-**Choose a locus for genotype-level follow-up.** Orient PC2 towards an increasing quantile contrast, then score each SNP by projecting its original whitened profile. This preserves its magnitude and precision. Print the score beside two of the observed slopes so you can see which part of the distribution drives it.
+**Choose a locus for genotype-level follow-up.** Orient PC2 towards an increasing quantile contrast, then score each SNP by projecting its original whitened profile. This preserves its magnitude and precision. These projections use `Y`; the `pca$scores` returned above instead use unit-length profiles and describe shape without the original magnitude. Print the score beside two of the observed slopes so you can see which part of the distribution drives it.
 
 ```r
 pc2 <- pca$vectors[, 2]
@@ -133,7 +139,7 @@ unname(round(coef(toy)[3], 2))
 [1] 2
 ```
 
-Here the fitted $h=+2$ means that the one-copy group is **2 units below** the midpoint. For a real lead, the following chunk needs participant-level data. Here `people` holds log bilirubin and the imputed dosage `g` of the aligned allele, plus age, sex and ancestry PCs. The quadratic term interpolates between the genotype classes. The paper used HC0 standard errors and 439,432 participants in this validation.
+Here the fitted $h=+2$ means that the one-copy group is **2 units below** the midpoint. For a real lead, the following chunk performs a new participant-level regression to test the dominance hypothesis suggested by the quantile profile. Here `people` holds log bilirubin and the imputed dosage `g` of the aligned allele, plus age, sex and ancestry PCs. The quadratic term interpolates between the genotype classes. The paper used HC0 standard errors and 439,432 participants in this validation. A PC score cannot supply this coefficient: the follow-up needs genotypes and outcomes for the participants.
 
 ```r
 people$homozygosity <- (people$g - 1)^2
