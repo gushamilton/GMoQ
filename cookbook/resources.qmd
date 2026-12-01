@@ -34,6 +34,10 @@ The UK Biobank figures use aggregate tables. The homepage shows the observed rs1
 
 For paper-code examples, run R from the paper repository root. `R/load.R` loads `data.table`, `yaml` and the shared analysis helpers. Each recipe names any additional packages and local inputs. The paper’s released lead profiles support individual worked fits. Full-scan examples expect a Stage 1 summary file, its pooled covariance and accompanying metadata for the same scan.
 
+The cookbook distinguishes the **installed `gmoq` package** from the **paper's sourced helpers**. For example, `make_weights_normal_mixture()` and `param_gwas_from_file()` belong to the package; `pca_unit()` and `parallel_analysis()` come from `R/pca.R` in the paper repository. Loading `gmoq` alone does not load those paper helpers. At first use on each page, the text explains the project-specific function's purpose, the arguments used and the returned object. General R and third-party functions retain their usual documentation.
+
+Saved output is identified separately from code that runs an analysis. In particular, a subgroup-excluded GWAS is a new Stage 1 analysis; reading its results into R does not remove participants from the original GWAS.
+
 For the chromosome 22 examples, use the public example’s Stage 1 outputs. Its README describes how to generate them and gives the reference estimates for the example seed. [Chromosome 22 example and reference output](https://github.com/gushamilton/GMoQ/tree/166635d49527e27f8a714247d551c17093e02a55/docs/examples/1kg_chr22)
 
 ## Edit the cookbook

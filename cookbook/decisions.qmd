@@ -9,6 +9,8 @@ summary: "Use the quantile effects to test a model you already have, or try and 
 
 ## Choose your route {#choose-route}
 
+For an exploratory analysis, start with **model-free PCA**, inspect the PC curves and lead SNP profiles, formulate a hypothesis about what generated them, then test its predictions. PCA detects shared genetic patterns without first choosing a distribution model; it does not identify their biological source by itself. If you already have a substantive model, you can fit it directly after Stage 1. The testosterone mixture followed that prior-model route, without PCA as an initial step.
+
 ```{=html}
 <figure class="decision-flow" aria-labelledby="route-question">
   <div class="flow-question" id="route-question">Did you specify a model before seeing the genetic results?</div>
@@ -24,8 +26,9 @@ summary: "Use the quantile effects to test a model you already have, or try and 
       <h3>I’m unsure which model fits</h3>
       <ol>
         <li><a href="#stage-one">Run Stage 1</a><small>Use the same quantile GWAS first stage.</small></li>
-        <li><a href="#read-pcs">Run PCA and retain supported PCs</a><small>Inspect loadings and the lead SNPs that express each pattern.</small></li>
-        <li><a href="#match-clues">Shortlist models and fit Stage 2</a><small>Match the genetic patterns to the phenotype and its measurement, and try to find coherent patterns in the function of genes near the hits.</small></li>
+        <li><a href="#read-pcs">Run model-free PCA</a><small>Retain supported PCs and inspect their curves and lead SNP profiles.</small></li>
+        <li><a href="#match-clues">Formulate a hypothesis</a><small>Use the patterns, phenotype and measurement process to propose an explanation.</small></li>
+        <li><a href="#test-the-explanation">Test the hypothesis</a><small>Fit the candidate Stage 2 model and test its predictions with targeted follow-up analyses.</small></li>
       </ol>
     </div>
   </div>
@@ -41,13 +44,15 @@ Run the quantile GWAS on the intended sample. Keep the per-allele slopes at each
 
 ### If you already have a model {#prior-model}
 
-Suppose an assay has a documented lower limit and your question is whether an allele shifts the latent concentration. Specify the limit, the latent distribution and the location effect. Run Stage 1 with the flagged observations retained at the floor, build the censoring model’s weights on the interior quantiles, then estimate the allelic shift in Stage 2. **You can go directly from Stage 1 to this fit.** Plot the observed and fitted effects for representative leads. A systematic residual, such as a missed upper tail at several loci, is a reason to explore an extension and report it as a follow-up. [Tobit recipe](recipes/tobit.html) · [Stage 2 projection](methods.html#project-onto-a-stage-2-model)
+The testosterone analysis began with the intention to fit a mixture to a population containing women and men. Its two-component model was motivated by the phenotype, so the authors went from Stage 1 to fitting component effects in Stage 2 without first using PCA to choose a model. They then compared those effects with sex-stratified GWAS. [Mixture recipe](recipes/normal-mixture.html)
+
+Similarly, suppose an assay has a documented lower limit and your question is whether an allele shifts the latent concentration. Specify the limit, the latent distribution and the location effect. Run Stage 1 with the flagged observations retained at the floor, build the censoring model’s weights on the interior quantiles, then estimate the allelic shift in Stage 2. **You can go directly from Stage 1 to this fit.** Plot the observed and fitted effects for representative leads. A systematic residual, such as a missed upper tail at several loci, is a reason to explore an extension and report it as a follow-up. [Tobit recipe](recipes/tobit.html) · [Stage 2 projection](methods.html#project-onto-a-stage-2-model)
 
 ## If you are unsure, read the PCs and the lead profiles together {#read-pcs}
 
 1. **Decide how many directions you can detect.** Collect approximately independent lead SNPs through pruning and thresholding, align their alleles, and whiten the profiles using the Stage 1 covariance so that correlated sampling error is accounted for. The paper applies uncentred PCA to unit-length whitened profiles. Sequential parallel analysis asks whether each additional PC explains more than expected after the preceding PCs and noise. Stop at the first unsupported component. If none pass, the lead set gives too little evidence to choose a shape from PCA. If one passes, inspect its shape. Even one common direction can rise across percentiles. [Run PCA and read the two-versus-three-PC output](methods.html#use-pca-to-choose-a-model)
 2. **Extract two different things.** A **loading curve** shows where a shared direction acts across the percentiles. Map it back from whitened coordinates to phenotype units. A **lead score** shows how strongly, and in which direction, one SNP’s profile aligns with that PC. Take several independent leads from each end of a retained score and a lead near zero with a comparable mean-effect signal. Plot their original, signed quantile effects with standard errors. A PC can mix location, spread and subgroup effects, and reversing its sign reverses all its scores together. [Extract the retained loading curves](methods.html#from-pc-count-to-a-biological-hypothesis)
-3. **Ask whether the pattern repeats.** One unusual SNP points you towards a locus-specific follow-up. If unrelated leads show the same tail or shoulder, look for a feature of the phenotype that could explain it, or check whether the set of genes is associated with a known related trait or disease that could be impacting the trait distribution. For a marginal PC, repeat the analysis leaving out the strongest locus and check sensitivity to lead selection. A smaller sample or a noisier tail can hide an otherwise real direction.
+3. **Formulate an explanation for the pattern.** One unusual SNP points you towards a locus-specific hypothesis. If unrelated leads show the same tail or shoulder, look for a feature of the phenotype that could explain it, or check whether the set of genes is associated with a known related trait or disease that could be impacting the trait distribution. State a prediction that would distinguish this explanation from alternatives, then test it in a follow-up. For a marginal PC, also check sensitivity to the strongest locus and lead selection. A smaller sample or a noisier tail can hide an otherwise real direction.
 
 <details class="pc-shortlist">
 <summary>Select leads with contrasting PC scores in R</summary>
@@ -76,6 +81,8 @@ print(as.data.frame(similar[example_rows, .(snp_id, allele = effect_allele,
 ```
 
 Plot the third loading in one panel and the observed quantile effects for the three selected SNPs in another. Keep the raw slopes in log-HbA1c units so their magnitudes remain interpretable.
+
+`R/load.R` makes the paper's helper functions available. `tau_grid()` returns the default 45 probability levels from 0.02 to 0.98. `lead_set_matrix(released, "log_hba1c_A_deltamu", tau)` takes the released profile table, the name of the lead set and the desired quantile order. It returns `B` (one profile per SNP), `meta` (matching identifiers, alleles and genotype information) and `source` (the Stage 1 scan name). The selected rows of `B` below are the original SNP effects, not the normalised PC scores.
 
 ```r
 source("R/load.R")
@@ -112,7 +119,15 @@ The log-HbA1c distribution has a long upper tail. Across 472 leads, parallel ana
 </div>
 ```
 
-At *TCF7L2* (rs7903146), the T allele raised the median by **0.0068** log units and the 98th percentile by **0.0683**. At *FN3KRP* (rs1046917), the corresponding A-allele effects were **0.0091** and **0.0073**. That contrast motivates a model in which some alleles act preferentially on a smaller high-HbA1c group. The authors fitted a mixture without using diagnoses, then checked the membership effects against diabetes associations. Excluding people with recorded diabetes left two detectable PCs, in a different sample and lead set. [Hidden-subgroup recipe and released profiles](recipes/hidden-subgroup.html)
+At *TCF7L2* (rs7903146), the T allele raised the median by **0.0068** log units and the 98th percentile by **0.0683**. At *FN3KRP* (rs1046917), the corresponding A-allele effects were **0.0091** and **0.0073**. That contrast motivates a model in which some alleles act preferentially on a smaller high-HbA1c group, with people with type 1 or type 2 diabetes as a plausible contributor. The authors fitted a mixture without using diagnoses, then checked its membership effects against diabetes associations. They also **reran the Stage 1 quantile GWAS after excluding recorded diabetes cases** and repeated PCA using the new slopes and covariance. Two detectable PCs remained. The loss of the third direction supports the subgroup hypothesis, alongside the direct diabetes comparisons. [Hidden-subgroup recipe and released profiles](recipes/hidden-subgroup.html)
+
+### Use follow-up analysis to test the explanation {#test-the-explanation}
+
+A profile suggests a hypothesis; a follow-up asks whether a prediction of that hypothesis holds. For HbA1c, the prediction is that removing the diabetes-related subgroup should weaken the extra upper-tail pattern. For lung function, a smoking hypothesis predicts different allelic effects in ever- and never-smokers. For dominance, it predicts that the heterozygote mean departs from the midpoint of the two homozygote means.
+
+State the prediction before running the follow-up. Exclusion or stratification needs **a new Stage 1 GWAS in the intended participants**, with its own quantiles, slopes and covariance, followed by PCA or the chosen Stage 2 model. Loading a released comparison table only reads results of that earlier work. Direct interaction or dominance regressions instead test the proposed modifier or genotype pattern using participant data. The [101 follow-up](methods.html#test-a-subgroup-hypothesis), [smoking analysis](recipes/variance-qtl.html#test-the-candidate-modifier) and [dominance recipe](recipes/dominance.html#fit-stage-2) illustrate these different tests.
+
+Interpret the predicted change alongside uncertainty. A restricted sample may lose a PC because it has less power or a different lead set; compare allele-aligned profiles at common leads where possible. Agreement with measured diagnoses, exposure interactions or genotype means makes the explanation more credible. An exploratory follow-up in overlapping participants is useful evidence, but is not an independent replication or proof of a unique mechanism.
 
 ## Match the phenotype and the lead patterns {#match-clues}
 

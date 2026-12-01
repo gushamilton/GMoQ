@@ -120,6 +120,11 @@ Read across each row. In this simulated draw, the allele is associated with high
 
 For an observed phenotype, let `y` be the zero-inclusive vector for the people Stage 1 analysed, and let `tau` be the interior grid actually used. Estimate the positive distribution on these same people and check its fit. Use the **unconditional Stage 1 density** for the membership column. The log-median column retains the model derivative $Q$. The following file call assumes Stage 1 used precisely this grid. With full-grid summaries, select the same interior entries of `b` and both axes of `V` before the projection above.
 
+Two installed-package functions implement the observed-data version:
+
+- `gmoq::stage1_kde_density(y, q)` takes the Stage 1 phenotype vector, including zeros, and its quantiles. It returns one density estimate per `q`. The default is the Stage 1 Gaussian kernel with Silverman bandwidth and `density_floor = 1e-8`; match the method and analysed phenotype if your Stage 1 settings differ. Its density is for the whole sample, whereas `f_positive` in the simulation was conditional on a positive value.
+- `gmoq::param_gwas_from_file()` takes the Stage 1 effect file, its pooled `sigma0_file`, and the quantile-by-parameter matrix `W_obs`. `tau_cov_estimator = "ols"` chooses ordinary least squares; the defaults `se_mode = "tau_cov"` and `cov_source = "pooled"` propagate cross-quantile covariance scaled by each SNP's genotype information. Matching metadata sidecars must accompany the files. It returns a SNP table containing `log_odds_positive`, `positive_log_median`, their `_se` columns and test diagnostics. Parameter `_p` columns depend on available reference information.
+
 ```r
 p <- mean(y > 0)
 positive_log <- log(y[y > 0])

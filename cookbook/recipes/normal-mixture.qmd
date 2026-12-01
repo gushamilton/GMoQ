@@ -46,6 +46,8 @@ Across independent leads the model allows **up to three genetic directions**. Mo
 
 ## Fit Stage 2
 
+The testosterone analysis was motivated by a mixture model from the outset and fitted it directly after Stage 1; PCA was not used to choose that model.
+
 ### Two normal components with known genetic effects
 
 The package’s public chromosome 22 example simulates the phenotype on 1000 Genomes genotypes. Its lower component has mean 0 and SD 1, its upper component has mean 4 and SD 1, and its five causal SNPs alter lower-component membership. This chunk starts after the example's Stage 1 and uses its default output directory. Read the realised lower-component proportion and the grid actually analysed.
@@ -65,6 +67,11 @@ p_lower <- as.numeric(sub("p1=", "", readLines(file.path(work, "mixture_baseline
 
 Build one row of the design matrix per quantile. The two location columns are the probabilities of component membership at that phenotype value and sum to one. The hybrid design divides the membership derivative by the Stage 1 kernel density. This matters in a nearly empty gap, where a fitted mixture can reproduce the cumulative distribution while missing the local density.
 
+Both functions in the next call come from the installed `gmoq` package:
+
+- `stage1_kde_density(y, q)` takes the same phenotype vector used by Stage 1 and its baseline quantiles. It returns one kernel density estimate per quantile. The defaults reproduce Stage 1's Gaussian kernel and Silverman bandwidth, with `density_floor = 1e-8`. Match any nondefault Stage 1 density settings and use its analysed phenotype, including any prior LOCO subtraction.
+- `make_weights_normal_mixture()` takes probability levels `taus`, their phenotype values `q` (the `q_tau` argument), the lower-component proportion `p1`, and the two means and SDs. `include_membership = TRUE` adds the log-odds membership effect; `density = "hybrid"` uses the supplied `stage1_density` for that column. It returns `W`, a quantile-by-parameter matrix with columns `gamma`, `beta_1` and `beta_2`. These are predicted effect shapes, not fitted SNP coefficients.
+
 ```r
 W <- make_weights_normal_mixture(
   taus, q, p1 = p_lower,
@@ -81,6 +88,8 @@ c(quantiles = nrow(W), parameters = ncol(W), rank = qr(W)$rank)
 ```
 
 A rank of three means that the analysed grid distinguishes all three model columns algebraically. Proceed to estimate them jointly. If the rank is smaller, inspect the component separation and quantile coverage before trying to report separate effects. Even with full rank, heavy overlap can leave the coefficients imprecise. Their standard errors reveal how much information the fit actually contains.
+
+`param_gwas_from_file()` is the package's file-based Stage 2 fitter. `stage1_file` supplies each SNP's quantile effects and genotype information; `W` supplies the three model shapes in the same quantile order. `sigma0_file` supplies the pooled covariance, with matching scan and covariance metadata beside the files. `se_mode = "tau_cov"` uses the cross-quantile covariance, `cov_source = "pooled"` scales it by each SNP's `d_resid`, and `tau_cov_estimator = "ols"` chooses ordinary least squares for the estimates. The returned table has one row per retained SNP, identifiers and alleles, `gamma`, `beta_1`, `beta_2`, their `_se` columns, and test diagnostics. Parameter `_p` columns are supplied when the required reference information is available. We inspect the known causal variants below.
 
 ```r
 fit <- param_gwas_from_file(

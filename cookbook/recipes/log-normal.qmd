@@ -48,6 +48,12 @@ On log BMI, the pointwise median of the normalised lead profiles rose from 0.58 
 
 Start R in a local copy of **gmoq-paper-code**. The released lead profiles contain 45 effect estimates per variant and the residual dosage sum of squares, $d$. Read the empirical BMI quantiles and select rs1421085 at *FTO*, oriented to the BMI-increasing C allele.
 
+The following are **paper-code helpers**, made available by the two sourced files:
+
+- `tau_grid()` returns the default 45 probability levels. `read_result(analysis, name)` reads `results/<analysis>/<name>.csv` into a data frame; the default `root` is the repository's results folder. Later calls use the same reader for archived baseline fits and model scores.
+- `stage1_quantiles(baseline, "bmi", tau)` selects BMI from the baseline table and aligns it to `tau`. It returns `q`, the phenotype quantiles, and `fhat`, the Stage 1 densities; here we use `q`.
+- `read_lead_profiles()` loads the released lead-profile table. `read_lead_set(profiles, "bmi_A_regenie", tau)` selects the named set and returns `B`, the SNP-by-quantile matrix, `meta`, the aligned SNP identifiers, alleles and `d_resid`, and `source`, the scan name. Here `profiles` is supplied directly by `read_lead_profiles()`.
+
 ```r
 source("R/load.R")                         # loads data.table and the paper helpers
 source("analysis/05_bmi/bmi_common.R")
@@ -62,6 +68,8 @@ stopifnot(!is.na(i))
 ```
 
 **Does the shifted baseline describe the phenotype well enough?** Fit it to the 45 empirical quantiles. Inspect the optimiser’s return code and the maximum absolute difference between fitted and observed quantiles, measured in kg/m².
+
+`fit_shifted_lognormal(q_bmi, tau)` takes matched phenotype quantiles and probability levels. It tries several starting values and minimises their squared discrepancy from a shifted log-normal, requiring a positive log-SD and an offset below the smallest quantile. It returns a named numeric vector: fitted `c`, `m` and `s`, the squared-error sum `sse`, convergence code `conv`, and largest absolute quantile error `max_abs_q_err`. This fits the phenotype baseline; it does not yet estimate a SNP effect.
 
 ```r
 baseline_fit <- fit_shifted_lognormal(q_bmi, tau)
@@ -110,6 +118,10 @@ print(round(comparison[j, ], 2), row.names = FALSE)
 At the 98th percentile, allowing an offset brings the predicted BMI from 37.76 to 39.43 kg/m², close to the observed 39.75. The two shifted fits agree to the displayed precision. Proceed with the shifted baseline for this example. In a new trait, plot observed against fitted values across all levels. If different starts give materially different tail predictions, or both fits systematically miss the tail, resolve the baseline before interpreting a genetic spread effect there.
 
 **Which parameters does the allele change?** Build the three derivative columns and fit them jointly. The paper’s helper propagates the full chromosome-specific Stage 1 covariance, $\Sigma_0/d$, into their standard errors.
+
+- `shifted_lognormal_weights(baseline_fit, tau)` takes the fitted baseline vector and quantile levels. It returns a matrix with columns `additive`, `multiplicative` and `sdlog`: derivatives with respect to `c`, `m` and `s`.
+- `read_lead_sigma0("bmi", tau)` reads the released covariance for the BMI scan, orders both axes by `tau`, and returns a list indexed by chromosome plus `"mean"`. We select this SNP's chromosome.
+- `project_profiles(B, H, Sigma0, d)` takes a SNP profile or matrix of profiles, a quantile-by-parameter design, the unscaled pooled covariance, and residual genotype information. In the call below these are `leads$B[i, ]`, `W`, `sigma0` and `leads$meta$d_resid[i]`. It returns `theta` (SNP-by-parameter estimates), `V` (one parameter covariance matrix per SNP) and the projection matrix `A`. The helper divides by `d` itself; do not divide `sigma0` beforehand.
 
 ```r
 W <- shifted_lognormal_weights(baseline_fit, tau)
