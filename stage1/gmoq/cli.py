@@ -2536,17 +2536,17 @@ def _main(argv, geno_source, run_files):
             require_codec()
         except ImportError as exc:
             parser.error(str(exc))
+        open_table = archive_writer
+        table_suffix, other_suffix = ".stage1.pco", ".stage1.tsv.gz"
+    else:
+        open_table = functools.partial(gzip.open, mode='wt', compresslevel=OUTPUT_GZIP_LEVEL)
+        table_suffix, other_suffix = ".stage1.tsv.gz", ".stage1.pco"
     if args.gmoq_store:
         from .store import _require_pcodec
         try:
             _require_pcodec()
         except ImportError as exc:
             parser.error(str(exc))
-        open_table = archive_writer
-        table_suffix, other_suffix = ".stage1.pco", ".stage1.tsv.gz"
-    else:
-        open_table = functools.partial(gzip.open, mode='wt', compresslevel=OUTPUT_GZIP_LEVEL)
-        table_suffix, other_suffix = ".stage1.tsv.gz", ".stage1.pco"
     if geno_source is not None:
         # Batches come from a shared decoder and are processed synchronously, so
         # the shared buffer can be released as soon as this job has read it.
