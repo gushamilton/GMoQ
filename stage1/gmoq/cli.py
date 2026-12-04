@@ -2331,6 +2331,10 @@ def _main(argv, geno_source, run_files):
                         help='Format of the Stage 1 table. gzip writes .stage1.tsv.gz '
                              '(default). pcodec writes a lossless .stage1.pco archive '
                              'and requires --cov-mode pooled-only.')
+    parser.add_argument('--gmoq-store', dest='gmoq_store', action='store_true', default=False,
+                        help='Also export a .gmoq v1.0 distributional summary-statistic store '
+                             '(<out>.gmoq/) using quantile-delta Pcodec compression at 0.01 Z '
+                             'precision (see docs/GMOQ_STANDARD_V1.md; requires gmoq[pcodec]).')
     
     # Optional arguments
     parser.add_argument('--sample', default=None,
@@ -2537,6 +2541,12 @@ def _main(argv, geno_source, run_files):
     else:
         open_table = functools.partial(gzip.open, mode='wt', compresslevel=OUTPUT_GZIP_LEVEL)
         table_suffix, other_suffix = ".stage1.tsv.gz", ".stage1.pco"
+    if args.gmoq_store:
+        from .store import _require_pcodec
+        try:
+            _require_pcodec()
+        except ImportError as exc:
+            parser.error(str(exc))
     if geno_source is not None:
         # Batches come from a shared decoder and are processed synchronously, so
         # the shared buffer can be released as soon as this job has read it.
@@ -3120,6 +3130,29 @@ def _main(argv, geno_source, run_files):
         write_cov_meta(meta_path, cov_meta)
     if args.output_format == 'pcodec':
         _publish_pcodec_outputs(staging_dir, Path(out_dir))
+    if args.gmoq_store:
+        from .store import convert_stage1_to_gmoq
+        for p_idx, col in enumerate(pheno_cols):
+            if not sigma0_by_chr[p_idx]:
+                continue
+            s0_raw = next(iter(sigma0_by_chr[p_idx].values()))
+            sd0 = np.sqrt(np.maximum(np.diag(s0_raw), 1e-15))
+            s0_corr = s0_raw / np.outer(sd0, sd0)
+            y_arr = np.asarray(y_values[col], dtype=np.float64)
+            c_grid = np.quantile(y_arr, taus)
+            p_exceed = 1.0 - np.asarray(taus, dtype=np.float64)
+            final_prefix = os.path.join(out_dir, os.path.basename(out_prefixes[p_idx]))
+            store_dir = Path(f"{final_prefix}.gmoq")
+            convert_stage1_to_gmoq(
+                final_tables[p_idx],
+                store_dir,
+                trait_id=col,
+                n_total=int(len(y_arr)),
+                c_grid=c_grid,
+                p_exceed=p_exceed,
+                s0_cdf=s0_corr,
+            )
+            logger.info("Wrote .gmoq v1.0 store: %s", store_dir)
     log_mem(
         f"Batch compute time: {total_compute:.1f}s, write time: {total_write:.1f}s, "
         f"batch total: {time.perf_counter() - t_batches:.1f}s"

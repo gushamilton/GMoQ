@@ -3,3 +3,4 @@
 __version__ = "0.9.0"
 
 from .core import run_stage1, compute_rif, compute_block_scores
+from .store import open_store, convert_stage1_to_gmoq

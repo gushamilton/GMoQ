@@ -30,6 +30,7 @@ Issues = "https://github.com/gushamilton/GMoQ/issues"
 [project.scripts]
 gmoq-stage1 = "gmoq.cli:main"
 gmoq-unpack = "gmoq.archive:main"
+gmoq-store = "gmoq.store:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "gmoq.__version__"}
