@@ -3,8 +3,7 @@
 * Stage 1 can write a lossless Pcodec archive with `--cov-mode pooled-only
   --output-format pcodec`. Both Stage 2 file readers accept the resulting
   `.stage1.pco` file and its usual pooled covariance sidecars. Gzip remains the default.
-* Faster Stage 1 pooled covariate projection via BLAS `dgemm` on large SNP panels,
-  plus native multi-threaded `zstd` BGEN decompression when `libzstd` is available.
+* Native multi-threaded `zstd` BGEN decompression when `libzstd` is available.
 * Faster, leaner Stage 2: caches `H0 = M Sigma_0 M'` in calibrated `Q` and pooled
   GLS factorizations per shared covariance record, and avoids duplicating numeric
   Stage 1 columns in `param_gwas_from_file()` / `param_gwas_multi_from_file()`.

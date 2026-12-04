@@ -413,6 +413,7 @@ inline py::tuple pooled_bin_fast(
     const double* __restrict__ e_dot_R = plan.e_dot_R_sorted.data();
     const bool has_intercept = plan.has_intercept;
     const bool need_q = (K > 1 || !has_intercept);
+    const bool avx2 = use_avx2();
 
 #ifdef _OPENMP
     if (n_threads > 0) omp_set_num_threads(n_threads);
@@ -518,76 +519,69 @@ inline py::tuple pooled_bin_fast(
         for (size_t j = 0; j < M; j++) if (keep[j]) kept.push_back(j);
 
         const size_t n_kept = kept.size();
+        const size_t n_panels = (n_kept + PBLK - 1) / PBLK;
         const size_t Kpad = plan.Kpad;
         const double* __restrict__ Q_pad = plan.Q_pad.data();
 
-        // Pass 2: compute QtGc = Q^T G_c via BLAS dgemm on column-major row tiles.
-        // Q_pad is (N, Kpad) row-major, which is (Kpad, N) column-major — so each
-        // row tile is directly a (Kpad, rlen) column-major Armadillo view of Q^T.
-        // Blocking up to 128 SNPs per panel streams Q_pad ~16x fewer times than
-        // 8-SNP panels and uses hardware BLAS (Accelerate AMX / OpenBLAS / MKL).
-        const int nt_eff = (n_threads > 0) ? n_threads : 1;
-        const size_t gemm_pblk = std::min<size_t>(
-            128,
-            std::max<size_t>(8, (n_kept + static_cast<size_t>(nt_eff) - 1) / static_cast<size_t>(nt_eff))
-        );
-        const size_t gemm_rblk = 4096;
-        const size_t n_panels = (n_kept + gemm_pblk - 1) / gemm_pblk;
-
+        // Pass 2: compute QtGc = Q^T G_c in L2-resident row tiles, parallel over 8-SNP panels.
         #pragma omp parallel
         {
-            std::vector<double> gc_tile(gemm_rblk * gemm_pblk, 0.0);
-            arma::mat accm_mat(Kpad, gemm_pblk, arma::fill::zeros);
+            std::vector<double> gt(RBLK * PBLK, 0.0);
+            std::vector<double> accm(Kpad * PBLK, 0.0);
 
             #pragma omp for schedule(static)
             for (int64_t ip = 0; ip < static_cast<int64_t>(n_panels); ip++) {
-                const size_t p0 = static_cast<size_t>(ip) * gemm_pblk;
-                const size_t np = std::min<size_t>(gemm_pblk, n_kept - p0);
-                std::vector<size_t> cols_p(np);
-                std::vector<double> gm_p(np);
+                const size_t p0 = static_cast<size_t>(ip) * PBLK;
+                const size_t np = std::min<size_t>(PBLK, n_kept - p0);
+                size_t cols_p[PBLK];
+                double gm_p[PBLK];
                 for (size_t p = 0; p < np; p++) {
                     cols_p[p] = kept[p0 + p];
                     gm_p[p] = gmean_all[cols_p[p]];
                 }
 
-                arma::mat acc_view(accm_mat.memptr(), Kpad, np, false, true);
-                acc_view.zeros();
+                std::fill(accm.begin(), accm.end(), 0.0);
 
-                for (size_t i0 = 0; i0 < N; i0 += gemm_rblk) {
-                    const size_t rlen = std::min<size_t>(gemm_rblk, N - i0);
+                for (size_t i0 = 0; i0 < N; i0 += RBLK) {
+                    const size_t rlen = std::min<size_t>(RBLK, N - i0);
+                    // Zero padding columns once if np < PBLK.
+                    if (np < PBLK) {
+                        std::fill(gt.begin(), gt.begin() + rlen * PBLK, 0.0);
+                    }
                     for (size_t p = 0; p < np; p++) {
                         const double gm = gm_p[p];
-                        double* __restrict__ dst = gc_tile.data() + p * rlen;
+                        double* __restrict__ dst = gt.data() + p;
                         if (rowmap == nullptr) {
                             const double* __restrict__ col = G_ptr + cols_p[p] * N_src + i0;
                             for (size_t r = 0; r < rlen; r++) {
                                 const double v = col[r];
-                                dst[r] = std::isfinite(v) ? (v - gm) : 0.0;
+                                dst[r * PBLK] = std::isfinite(v) ? (v - gm) : 0.0;
                             }
                         } else {
                             const double* __restrict__ col = G_ptr + cols_p[p] * N_src;
                             for (size_t r = 0; r < rlen; r++) {
                                 const double v = col[rowmap[i0 + r]];
-                                dst[r] = std::isfinite(v) ? (v - gm) : 0.0;
+                                dst[r * PBLK] = std::isfinite(v) ? (v - gm) : 0.0;
                             }
                         }
                     }
-                    const arma::mat Q_chunk(
-                        const_cast<double*>(Q_pad + i0 * Kpad),
-                        Kpad, rlen, false, true
-                    );
-                    const arma::mat G_chunk(gc_tile.data(), rlen, np, false, true);
-                    acc_view += Q_chunk * G_chunk;
+                    const double* __restrict__ qchunk = Q_pad + i0 * Kpad;
+                    if (avx2) {
+#ifdef GMOQ_POOLED_HAVE_AVX2
+                        sweep_rows_avx2(gt.data(), qchunk, Kpad, rlen, accm.data());
+#endif
+                    } else {
+                        sweep_rows_base(gt.data(), qchunk, Kpad, rlen, accm.data());
+                    }
                 }
 
-                // Finalise each SNP in the panel.
+                // Finalise each SNP in the 8-SNP panel.
                 for (size_t p = 0; p < np; p++) {
                     const size_t jj = cols_p[p];
-                    const double* __restrict__ qcol = acc_view.colptr(p);
                     double q2 = 0.0;
                     double w_qtg = 0.0;
                     for (size_t k = 0; k < K; k++) {
-                        const double qk = qcol[k];
+                        const double qk = accm[k * PBLK + p];
                         q2 += qk * qk;
                         if (!has_intercept) w_qtg += w[k] * qk;
                     }
@@ -604,7 +598,7 @@ inline py::tuple pooled_bin_fast(
                     for (size_t st = 0; st < T; st++) {
                         double num = -gcI[st] * inv_f[st];
                         for (size_t k = 0; k < K; k++) {
-                            num -= qcol[k] * QtR[k * T + st];
+                            num -= accm[k * PBLK + p] * QtR[k * T + st];
                         }
                         if (!has_intercept) {
                             num += gm * e_dot_R[st];
