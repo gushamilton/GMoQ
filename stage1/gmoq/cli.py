@@ -1590,8 +1590,13 @@ def native_bgen_decoder_reason(bgen_path: str, variants) -> Optional[str]:
     _, compression, layout = bgen_header_info(bgen_path)
     if layout != 2:
         return f"BGEN layout {layout} (only layout 2 is decoded natively)"
-    if compression not in (0, 1):
-        return "zstd compression (only zlib and uncompressed are decoded natively)"
+    if compression == 2:
+        has_zstd = (hasattr(_core.cpp_ext, "bgen_built_with_zstd")
+                    and bool(_core.cpp_ext.bgen_built_with_zstd()))
+        if not has_zstd:
+            return "zstd compression (extension was built without libzstd)"
+    elif compression not in (0, 1):
+        return f"unsupported compression code {compression}"
     return None
 
 

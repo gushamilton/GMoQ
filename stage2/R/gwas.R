@@ -969,7 +969,10 @@ param_gwas_from_file <- function(
   stage1_dt <- .read_stage1_file(stage1_file)
   data.table::setDT(stage1_dt)
   stage1_n_raw <- nrow(stage1_dt)
-  stage1_dt_raw <- data.table::copy(stage1_dt)
+  stage1_dt_raw <- if (se_mode == "tau_cov" && cov_source == "jackknife") {
+    id_cols <- intersect(c("snp_id", "chr", "bp", "effect_allele", "other_allele"), names(stage1_dt))
+    stage1_dt[, ..id_cols]
+  } else NULL
   stage1_filter <- .filter_multiallelic_stage1(stage1_dt, drop_multiallelic)
   stage1_dt <- stage1_filter$dt
   
@@ -1285,8 +1288,11 @@ param_gwas_multi_from_file <- function(
   # Covariance payloads and their IDs are indexed against the unfiltered Stage 1
   # rows. Keep that table for validation before dropping duplicated/multiallelic
   # records; offsets are subset below using the same keep_idx.
-  stage1_dt_raw <- data.table::copy(stage1_dt)
   stage1_n_raw <- nrow(stage1_dt)
+  stage1_dt_raw <- if (se_mode == "tau_cov" && cov_source == "jackknife") {
+    id_cols <- intersect(c("snp_id", "chr", "bp", "effect_allele", "other_allele"), names(stage1_dt))
+    stage1_dt[, ..id_cols]
+  } else NULL
   stage1_filter <- .filter_multiallelic_stage1(stage1_dt, drop_multiallelic)
   stage1_dt <- stage1_filter$dt
 

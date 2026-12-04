@@ -1608,6 +1608,8 @@ PYBIND11_MODULE(_stage1_cpp, m) {
 
     m.def("bgen_built_with_libdeflate", &gmoq_bgen::built_with_libdeflate,
           "True if the native BGEN decoder inflates with libdeflate (else zlib).");
+    m.def("bgen_built_with_zstd", &gmoq_bgen::built_with_zstd,
+          "True if the native BGEN decoder decompresses zstd blocks with libzstd.");
 
     m.def("bgen_decode_file_block", &gmoq_bgen::decode_file_block,
           "As bgen_decode_block, but each worker preads its records from fd at the\n"

@@ -116,7 +116,30 @@ def find_libdeflate():
     return None
 
 
+def find_libzstd():
+    """(include_dir, lib_dir) of libzstd if installed, else None.
+
+    Optional: enables native multi-threaded decompression of zstd-compressed
+    (compression == 2) BGEN records. GMOQ_NO_ZSTD=1 disables it.
+    """
+    if os.environ.get('GMOQ_NO_ZSTD'):
+        return None
+    for prefix in (os.environ.get('ZSTD_DIR'), os.environ.get('CONDA_PREFIX'),
+                   _brew_prefix('zstd'), '/opt/homebrew', '/usr/local', '/usr'):
+        if not prefix:
+            continue
+        inc = os.path.join(prefix, 'include')
+        if not os.path.exists(os.path.join(inc, 'zstd.h')):
+            continue
+        for libdir in (os.path.join(prefix, 'lib'), os.path.join(prefix, 'lib64'),
+                       '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu'):
+            if os.path.isdir(libdir) and any(f.startswith('libzstd.') for f in os.listdir(libdir)):
+                return inc, libdir
+    return None
+
+
 _deflate = find_libdeflate()
+_zstd = find_libzstd()
 _inc_dirs = [get_pybind_include()] + ([_arma[0]] if _arma else [])
 _lib_dirs = [_arma[1]] if _arma else []
 _link_args = ['-Wl,-rpath,' + _arma[1]] if _arma else []
@@ -129,6 +152,14 @@ if _deflate:
         _link_args.append('-Wl,-rpath,' + _deflate[1])
     _libs.append('deflate')
     _macros.append(('GMOQ_HAVE_LIBDEFLATE', '1'))
+if _zstd:
+    if _zstd[0] not in _inc_dirs:
+        _inc_dirs.append(_zstd[0])
+    if _zstd[1] not in _lib_dirs:
+        _lib_dirs.append(_zstd[1])
+        _link_args.append('-Wl,-rpath,' + _zstd[1])
+    _libs.append('zstd')
+    _macros.append(('GMOQ_HAVE_ZSTD', '1'))
 
 ext_modules = [
     Extension(

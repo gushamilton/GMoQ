@@ -249,105 +249,160 @@ List compute_gls_param_gwas(const arma::mat& beta_stage1,
 
   #ifdef _OPENMP
   omp_set_num_threads(n_threads);
-  #endif
-
-  #pragma omp parallel for schedule(dynamic, 20) \
+  #pragma omp parallel \
     reduction(+:d_beta_nonfinite,d_offset_bad,d_cov_nonfinite,d_ridge_tried, \
                 d_ridge_rescued,d_sigma_not_spd,d_solve_fail,d_xtx_not_spd, \
                 d_theta_fail,d_vtheta_fail,d_q_bad,d_ok)
-  for (int i = 0; i < n_snps; i++) {
-    const arma::vec beta_vec = beta_stage1.col(i);
-    if (!beta_vec.is_finite()) { d_beta_nonfinite++; continue; }
+  #endif
+  {
+    // Per-thread 1-entry cache for pooled covariance records: when consecutive
+    // SNPs share Sigma_0 (same start_idx) and differ only by scalar `scale`,
+    // factor Sigma_0 and form A_gls and Vtheta_0 once per unique Sigma_0.
+    long long cached_start = -1;
+    int cached_status = 0;  // 0 = ok, 1 = cov_nonfinite, 2 = sigma_not_spd, 3 = solve_fail, 4 = xtx_not_spd, 5 = vtheta_fail
+    bool cached_ridge_tried = false;
+    bool cached_ridge_rescued = false;
+    arma::mat L0(K, K);
+    arma::mat A_gls(n_params, K);
+    arma::mat Vtheta0(n_params, n_params);
+    arma::vec se0(n_params);
+    arma::vec vtheta0_upper(return_cov ? n_cov_params : 0);
 
-    const long long start_idx = (long long)(offsets[i] / 4);
-    if (start_idx < 0 || start_idx + n_cov_elements > cov_vec.size()) { d_offset_bad++; continue; }
+    #ifdef _OPENMP
+    #pragma omp for schedule(dynamic, 256)
+    #endif
+    for (int i = 0; i < n_snps; i++) {
+      const arma::vec beta_vec = beta_stage1.col(i);
+      if (!beta_vec.is_finite()) { d_beta_nonfinite++; continue; }
 
-    double scale = 1.0;
-    if (scales.size() != 0) {
-      scale = scales[i];
-      if (!std::isfinite(scale) || scale <= 0.0) { d_cov_nonfinite++; continue; }
-    }
+      const long long start_idx = (long long)(offsets[i] / 4);
+      if (start_idx < 0 || start_idx + n_cov_elements > cov_vec.size()) { d_offset_bad++; continue; }
 
-    arma::mat Sigma(K, K, arma::fill::zeros);
-    bool cov_ok = true;
-    int idx = 0;
-    for (int r = 0; r < K; r++) {
-      for (int c = r; c < K; c++) {
-        double v = cov_vec[start_idx + idx] * scale;
-        if (!std::isfinite(v)) {
-          cov_ok = false;
-          break;
-        }
-        Sigma(r, c) = v;
-        Sigma(c, r) = v;
-        idx++;
+      double scale = 1.0;
+      if (scales.size() != 0) {
+        scale = scales[i];
+        if (!std::isfinite(scale) || scale <= 0.0) { d_cov_nonfinite++; continue; }
       }
-      if (!cov_ok) break;
-    }
-    if (!cov_ok) { d_cov_nonfinite++; continue; }
 
-    arma::mat chol_tmp;
-    bool sigma_spd = arma::chol(chol_tmp, Sigma, "lower");
-    if (!sigma_spd && gls_ridge > 0.0) {
-      d_ridge_tried++;
-      const arma::vec d = Sigma.diag();
-      double diag_scale = arma::mean(d.elem(arma::find_finite(d)));
-      if (!std::isfinite(diag_scale) || diag_scale <= 0.0) diag_scale = 1.0;
-      Sigma.diag() += gls_ridge * diag_scale;
-      sigma_spd = arma::chol(chol_tmp, Sigma, "lower");
-      if (sigma_spd) d_ridge_rescued++;
-    }
-    if (!sigma_spd) { d_sigma_not_spd++; continue; }
+      if (start_idx != cached_start) {
+        cached_start = start_idx;
+        cached_status = 0;
+        cached_ridge_tried = false;
+        cached_ridge_rescued = false;
 
-    arma::mat rhs(K, n_params + 1);
-    rhs.cols(0, n_params - 1) = W_mat;
-    rhs.col(n_params) = beta_vec;
+        arma::mat Sigma0(K, K, arma::fill::zeros);
+        bool cov_ok = true;
+        int idx = 0;
+        for (int r = 0; r < K; r++) {
+          for (int c = r; c < K; c++) {
+            double v = cov_vec[start_idx + idx];
+            if (!std::isfinite(v)) {
+              cov_ok = false;
+              break;
+            }
+            Sigma0(r, c) = v;
+            Sigma0(c, r) = v;
+            idx++;
+          }
+          if (!cov_ok) break;
+        }
+        if (!cov_ok) {
+          cached_status = 1;
+        } else {
+          bool sigma_spd = arma::chol(L0, Sigma0, "lower");
+          if (!sigma_spd && gls_ridge > 0.0) {
+            cached_ridge_tried = true;
+            const arma::vec d = Sigma0.diag();
+            double diag_scale = arma::mean(d.elem(arma::find_finite(d)));
+            if (!std::isfinite(diag_scale) || diag_scale <= 0.0) diag_scale = 1.0;
+            Sigma0.diag() += gls_ridge * diag_scale;
+            sigma_spd = arma::chol(L0, Sigma0, "lower");
+            if (sigma_spd) cached_ridge_rescued = true;
+          }
+          if (!sigma_spd) {
+            cached_status = 2;
+          } else {
+            arma::mat LinvW;
+            bool ok = arma::solve(LinvW, arma::trimatl(L0), W_mat, arma::solve_opts::fast);
+            if (!ok || !LinvW.is_finite()) {
+              cached_status = 3;
+            } else {
+              arma::mat S0invW;
+              ok = arma::solve(S0invW, arma::trimatu(L0.t()), LinvW, arma::solve_opts::fast);
+              if (!ok || !S0invW.is_finite()) {
+                cached_status = 3;
+              } else {
+                arma::mat WtS0invW = LinvW.t() * LinvW;
+                WtS0invW = 0.5 * (WtS0invW + WtS0invW.t());
+                arma::mat chol_xtx;
+                if (!arma::chol(chol_xtx, WtS0invW, "lower")) {
+                  cached_status = 4;
+                } else {
+                  ok = arma::solve(Vtheta0, WtS0invW, arma::eye(n_params, n_params),
+                                   arma::solve_opts::fast + arma::solve_opts::likely_sympd);
+                  if (!ok || !Vtheta0.is_finite()) {
+                    cached_status = 5;
+                  } else {
+                    A_gls = Vtheta0 * S0invW.t();
+                    if (!A_gls.is_finite()) {
+                      cached_status = 5;
+                    } else {
+                      for (int p = 0; p < n_params; p++) {
+                        double var0 = Vtheta0(p, p);
+                        se0[p] = (std::isfinite(var0) && var0 > 0.0) ? std::sqrt(var0) : NA_REAL;
+                      }
+                      if (return_cov) {
+                        int out_idx = 0;
+                        for (int r = 0; r < n_params; r++) {
+                          for (int c = r; c < n_params; c++) {
+                            vtheta0_upper[out_idx++] = Vtheta0(r, c);
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
 
-    arma::mat SinvRhs;
-    bool ok = arma::solve(SinvRhs, Sigma, rhs,
-                          arma::solve_opts::fast + arma::solve_opts::likely_sympd);
+      if (cached_ridge_tried) d_ridge_tried++;
+      if (cached_ridge_rescued) d_ridge_rescued++;
+      if (cached_status != 0) {
+        if (cached_status == 1) d_cov_nonfinite++;
+        else if (cached_status == 2) d_sigma_not_spd++;
+        else if (cached_status == 3) d_solve_fail++;
+        else if (cached_status == 4) d_xtx_not_spd++;
+        else d_vtheta_fail++;
+        continue;
+      }
 
-    if (!ok || !SinvRhs.is_finite()) { d_solve_fail++; continue; }
+      arma::vec theta = A_gls * beta_vec;
+      if (!theta.is_finite()) { d_theta_fail++; continue; }
 
-    arma::mat SinvW = SinvRhs.cols(0, n_params - 1);
-    arma::vec SinvBeta = SinvRhs.col(n_params);
-    arma::mat WtSinvW = W_mat.t() * SinvW;
-    WtSinvW = 0.5 * (WtSinvW + WtSinvW.t());
-    if (!arma::chol(chol_tmp, WtSinvW, "lower")) { d_xtx_not_spd++; continue; }
+      arma::vec resid = beta_vec - W_mat * theta;
+      arma::vec z;
+      bool ok = arma::solve(z, arma::trimatl(L0), resid, arma::solve_opts::fast);
+      if (!ok || !z.is_finite()) { d_solve_fail++; continue; }
+      double q_val = arma::dot(z, z) / scale;
+      if (!std::isfinite(q_val)) { d_q_bad++; continue; }
+      if (q_val < -1e-8) { d_q_bad++; continue; }
+      if (q_val < 0.0) q_val = 0.0;
 
-    arma::vec WtSinvBeta = W_mat.t() * SinvBeta;
+      d_ok++;
+      params.col(i) = theta;
+      const double sqrt_scale = std::sqrt(scale);
+      for (int p = 0; p < n_params; p++) {
+        double s0 = se0[p];
+        se(p, i) = std::isfinite(s0) ? (s0 * sqrt_scale) : NA_REAL;
+      }
+      Q[i] = q_val;
 
-    arma::vec theta;
-    ok = arma::solve(theta, WtSinvW, WtSinvBeta,
-                     arma::solve_opts::fast + arma::solve_opts::likely_sympd);
-    if (!ok || !theta.is_finite()) { d_theta_fail++; continue; }
-
-    arma::mat Vtheta;
-    ok = arma::solve(Vtheta, WtSinvW, arma::eye(n_params, n_params),
-                     arma::solve_opts::fast + arma::solve_opts::likely_sympd);
-    if (!ok || !Vtheta.is_finite()) { d_vtheta_fail++; continue; }
-
-    arma::vec resid = beta_vec - W_mat * theta;
-    arma::vec SinvResid = SinvBeta - SinvW * theta;
-    double q_val = arma::dot(resid, SinvResid);
-    if (!std::isfinite(q_val)) { d_q_bad++; continue; }
-    if (q_val < -1e-8) { d_q_bad++; continue; }
-    if (q_val < 0.0) q_val = 0.0;
-
-    d_ok++;
-    params.col(i) = theta;
-    for (int p = 0; p < n_params; p++) {
-      double var = Vtheta(p, p);
-      se(p, i) = (std::isfinite(var) && var > 0.0) ? std::sqrt(var) : NA_REAL;
-    }
-    Q[i] = q_val;
-
-    if (return_cov) {
-      int out_idx = 0;
-      for (int r = 0; r < n_params; r++) {
-        for (int c = r; c < n_params; c++) {
-          param_cov_upper(i, out_idx) = Vtheta(r, c);
-          out_idx++;
+      if (return_cov) {
+        for (int out_idx = 0; out_idx < n_cov_params; out_idx++) {
+          param_cov_upper(i, out_idx) = vtheta0_upper[out_idx] * scale;
         }
       }
     }
@@ -553,12 +608,14 @@ NumericMatrix compute_q_calibration(NumericVector cov_vec, NumericVector offsets
     bool cached_diag_pos = false;
     bool cached_eig_ready = false;
     bool cached_eig_ok = false;
+    bool cached_H0_ready = false;
     arma::mat Sigma0(K, K, arma::fill::zeros);
+    arma::mat H0(K, K, arma::fill::zeros);
     arma::vec diag0(K, arma::fill::zeros);
     arma::vec lam0;
     double c1_0 = 0.0, c2_0 = 0.0, c3_0 = 0.0, c4_0 = 0.0;
     arma::vec inv_sqrt(K);
-    arma::mat Sigma(K, K);
+    arma::mat B(K, K);
 
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 256)
@@ -592,6 +649,7 @@ NumericMatrix compute_q_calibration(NumericVector cov_vec, NumericVector offsets
         }
         cached_eig_ready = false;
         cached_eig_ok = false;
+        cached_H0_ready = false;
         cached_start = start_idx;
       }
       if (!cached_sigma_ok) continue;
@@ -657,10 +715,22 @@ NumericMatrix compute_q_calibration(NumericVector cov_vec, NumericVector offsets
       }
 
       // General per-SNP path (jackknife covariance or non-proportional Dvar).
-      Sigma = Sigma0 * scale;
+      // Cache H0 = M Sigma0 M' per shared covariance record so each SNP forms
+      // B = scale * D^-1/2 H0 D^-1/2 in O(K^2) instead of two KxK matrix products.
+      if (!cached_H0_ready) {
+        H0 = M_mat * Sigma0 * M_mat.t();
+        H0 = 0.5 * (H0 + H0.t());
+        cached_H0_ready = true;
+      }
       for (int t = 0; t < K; t++) inv_sqrt[t] = 1.0 / std::sqrt(d[t]);
-      arma::mat C = arma::diagmat(inv_sqrt) * M_mat;
-      arma::mat B = C * Sigma * C.t();
+      for (int c = 0; c < K; c++) {
+        const double sc = scale * inv_sqrt[c];
+        double* b_col = B.colptr(c);
+        const double* h_col = H0.colptr(c);
+        for (int r = 0; r < K; r++) {
+          b_col[r] = sc * inv_sqrt[r] * h_col[r];
+        }
+      }
       B = 0.5 * (B + B.t());
 
       arma::vec ev;

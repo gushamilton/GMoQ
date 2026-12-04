@@ -24,6 +24,9 @@
 #ifdef GMOQ_HAVE_LIBDEFLATE
 #include <libdeflate.h>
 #endif
+#ifdef GMOQ_HAVE_ZSTD
+#include <zstd.h>
+#endif
 #include <unistd.h>
 #include <cerrno>
 
@@ -86,13 +89,24 @@ private:
     bool ok_ = true;
 };
 
-// zlib-stream inflater: libdeflate when built with it (one decompressor per
-// thread), zlib otherwise.  Both are exact; libdeflate is ~2x faster.
+// Inflater for zlib (compression == 1) and zstd (compression == 2) BGEN blocks:
+// libdeflate when built with it (one decompressor per thread), zlib otherwise;
+// libzstd when built with it (one DCtx per thread).
 struct Inflater {
 #ifdef GMOQ_HAVE_LIBDEFLATE
     libdeflate_decompressor* d = libdeflate_alloc_decompressor();
-    ~Inflater() { if (d) libdeflate_free_decompressor(d); }
 #endif
+#ifdef GMOQ_HAVE_ZSTD
+    ZSTD_DCtx* zctx = ZSTD_createDCtx();
+#endif
+    ~Inflater() {
+#ifdef GMOQ_HAVE_LIBDEFLATE
+        if (d) libdeflate_free_decompressor(d);
+#endif
+#ifdef GMOQ_HAVE_ZSTD
+        if (zctx) ZSTD_freeDCtx(zctx);
+#endif
+    }
     // Returns true iff exactly dst_len bytes were produced.
     bool inflate(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len) {
 #ifdef GMOQ_HAVE_LIBDEFLATE
@@ -106,10 +120,29 @@ struct Inflater {
         const int rc = uncompress(dst, &dest_len, src, static_cast<uLong>(src_len));
         return rc == Z_OK && dest_len == dst_len;
     }
+    bool inflate_zstd(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len) {
+#ifdef GMOQ_HAVE_ZSTD
+        const size_t got = zctx
+            ? ZSTD_decompressDCtx(zctx, dst, dst_len, src, src_len)
+            : ZSTD_decompress(dst, dst_len, src, src_len);
+        return !ZSTD_isError(got) && got == dst_len;
+#else
+        (void)src; (void)src_len; (void)dst; (void)dst_len;
+        return false;
+#endif
+    }
 };
 
 inline bool built_with_libdeflate() {
 #ifdef GMOQ_HAVE_LIBDEFLATE
+    return true;
+#else
+    return false;
+#endif
+}
+
+inline bool built_with_zstd() {
+#ifdef GMOQ_HAVE_ZSTD
     return true;
 #else
     return false;
@@ -158,6 +191,16 @@ inline void decode_record(const uint8_t* rec, size_t rec_len, int compression,
             meta.status = REC_CORRUPT; meta.error = "zlib inflate failed"; return;
         }
         data_len = D;
+#ifdef GMOQ_HAVE_ZSTD
+    } else if (compression == 2) {
+        if (C < 4) { meta.status = REC_CORRUPT; meta.error = "short zstd block"; return; }
+        const uint32_t D = c.read<uint32_t>();
+        scratch.resize(static_cast<size_t>(D) + 8);
+        if (!inf.inflate_zstd(c.here(), C - 4, scratch.data(), D)) {
+            meta.status = REC_CORRUPT; meta.error = "zstd decompress failed"; return;
+        }
+        data_len = D;
+#endif
     } else {
         meta.status = REC_UNSUPPORTED; meta.error = "compression"; return;
     }
@@ -191,21 +234,22 @@ inline void decode_record(const uint8_t* rec, size_t rec_len, int compression,
     const double nan = std::numeric_limits<double>::quiet_NaN();
 
     if (B == 8) {
+        const double inv255 = 1.0 / 255.0;
         for (int64_t m = 0; m < n_out; ++m) {
             const int64_t i = idx[m];
             out[m] = (ploidy[i] & 0x80u)
                 ? nan
-                : static_cast<double>(2u * probs[2 * i] + probs[2 * i + 1]) / 255.0;
+                : static_cast<double>(2u * probs[2 * i] + probs[2 * i + 1]) * inv255;
         }
     } else {
-        const double denom = static_cast<double>((1ull << B) - 1ull);
+        const double inv_denom = 1.0 / static_cast<double>((1ull << B) - 1ull);
         for (int64_t m = 0; m < n_out; ++m) {
             const int64_t i = idx[m];
             if (ploidy[i] & 0x80u) { out[m] = nan; continue; }
             const uint64_t bit = static_cast<uint64_t>(i) * 2u * B;
             const uint64_t v0 = read_bits(probs, bit, B);
             const uint64_t v1 = read_bits(probs, bit + B, B);
-            out[m] = static_cast<double>(2u * v0 + v1) / denom;
+            out[m] = static_cast<double>(2u * v0 + v1) * inv_denom;
         }
     }
     meta.status = REC_OK;
