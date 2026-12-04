@@ -20,6 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+pcodec = ["pcodec==1.0.3", "zstandard>=0.25,<1"]
 dev = ["pytest", "pytest-cov", "setuptools", "bgen-reader"]   # what the tests need
 
 [project.urls]
@@ -28,6 +29,7 @@ Issues = "https://github.com/gushamilton/GMoQ/issues"
 
 [project.scripts]
 gmoq-stage1 = "gmoq.cli:main"
+gmoq-unpack = "gmoq.archive:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "gmoq.__version__"}

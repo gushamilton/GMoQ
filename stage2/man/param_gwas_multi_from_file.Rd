@@ -21,7 +21,10 @@ param_gwas_multi_from_file(
 )
 }
 \arguments{
-\item{stage1_file}{Path to Stage 1 results (.stage1.tsv.gz)}
+\item{stage1_file}{Path to Stage 1 results (\code{.stage1.tsv},
+\code{.stage1.tsv.gz}, or lossless \code{.stage1.pco}); see
+\code{\link{param_gwas_from_file}} for archive decoder requirements and
+temporary-file handling.}
 
 \item{W_list}{List of weight matrices (each T x K).}
 

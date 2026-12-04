@@ -1,3 +1,9 @@
+# gmoq 0.9.0
+
+* Stage 1 can write a lossless Pcodec archive with `--cov-mode pooled-only
+  --output-format pcodec`. Both Stage 2 file readers accept the resulting
+  `.stage1.pco` file and its usual pooled covariance sidecars. Gzip remains the default.
+
 # gmoq 0.8.1
 
 * Smaller Stage 1 output. `beta_tau_*` is written to 0.001 of its standard error and `se_tau_*`

@@ -69,6 +69,9 @@ gmoq-stage1 \
 This writes `results/chr22.stage1.tsv.gz` (quantile effects), `results/chr22.sigma0.tsv.gz`
 (pooled covariance) and the per-SNP covariance files `results/chr22.cov.*`. Run it once per
 BGEN (e.g. per chromosome); Stage 2 then reads each output separately.
+For lossless compression of a pooled-only scan, install `pip install './stage1[pcodec]'`
+and add `--cov-mode pooled-only --output-format pcodec`. Pass the resulting
+`.stage1.pco` file to Stage 2 with the same covariance sidecars.
 All options: [stage1/README.md](stage1/README.md).
 
 **Stage 2** — build `W` for your model from the phenotype values Stage 1 analysed (the samples

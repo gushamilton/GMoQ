@@ -8,7 +8,8 @@ Usage:
     gmoq-stage1 --bgen data.bgen --pheno pheno.txt --out results/chr22
     
 Outputs:
-    {out}.stage1.tsv.gz  - Beta/SE per SNP per tau, plus d_resid (see below)
+    {out}.stage1.tsv.gz  - Per-quantile effects and d_resid (default)
+    {out}.stage1.pco     - Lossless alternative for --cov-mode pooled-only
     {out}.cov.gz         - Upper triangle covariance matrices (binary)
     {out}.cov.ids.tsv.gz - SNP IDs for covariance alignment (one per row)
     {out}.cov.meta.json  - Covariance layout and jackknife degrees-of-freedom model
@@ -41,7 +42,9 @@ import sys
 import time
 import zlib
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable, Iterator, NamedTuple, Optional, List, Set
 
 import numpy as np
@@ -1506,6 +1509,33 @@ def _decode_variants(variants, bgen_path, bgen_indices, skipped: _SkipCount):
 # Python's 9: same content, ~2% larger, about 4x less compression CPU.
 OUTPUT_GZIP_LEVEL = 6
 
+
+def _publish_pcodec_outputs(staging_dir: Path, out_dir: Path) -> None:
+    """Install the completed sidecars and archives, rolling back a failed rename."""
+    files = sorted(staging_dir.iterdir(), key=lambda p: p.name.endswith(".stage1.pco"))
+    backups = staging_dir / "previous"
+    backups.mkdir()
+    replaced = []
+    try:
+        for path in files:
+            dest = out_dir / path.name
+            previous = None
+            if os.path.lexists(dest):
+                if not dest.is_file():
+                    raise OSError(f"Cannot replace non-file output: {dest}")
+                previous = backups / dest.name
+                os.replace(dest, previous)
+            replaced.append((dest, previous))
+            os.replace(path, dest)
+    except BaseException:
+        for dest, previous in reversed(replaced):
+            if previous is None:
+                dest.unlink(missing_ok=True)
+            else:
+                os.replace(previous, dest)
+        raise
+
+
 BGEN_DECODER_AUTO = "auto"
 BGEN_DECODER_NATIVE = "native"
 BGEN_DECODER_BGEN = "bgen"
@@ -2269,6 +2299,11 @@ def run_jobs(argv: list, args) -> None:
 
 
 def main(argv=None, geno_source=None):
+    with ExitStack() as run_files:
+        return _main(argv, geno_source, run_files)
+
+
+def _main(argv, geno_source, run_files):
     parser = argparse.ArgumentParser(
         description="G-MoQ Stage 1: Fast RIF quantile GWAS",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2286,7 +2321,11 @@ def main(argv=None, geno_source=None):
                         help='Comma-separated phenotype columns to analyze in one pass '
                              '(uses only samples with non-missing values across all phenotypes/covariates)')
     parser.add_argument('--out', required=False,
-                        help='Output prefix (creates {out}.stage1.tsv.gz, {out}.cov.gz)')
+                        help='Output prefix for the Stage 1 table and its covariance files')
+    parser.add_argument('--output-format', choices=('gzip', 'pcodec'), default='gzip',
+                        help='Format of the Stage 1 table. gzip writes .stage1.tsv.gz '
+                             '(default). pcodec writes a lossless .stage1.pco archive '
+                             'and requires --cov-mode pooled-only.')
     
     # Optional arguments
     parser.add_argument('--sample', default=None,
@@ -2480,6 +2519,19 @@ def main(argv=None, geno_source=None):
         if geno_source is not None:
             raise ValueError("--jobs cannot be nested")
         return run_jobs(sys.argv[1:] if argv is None else list(argv), args)
+    if args.output_format == 'pcodec':
+        if args.cov_mode != COV_MODE_POOLED_ONLY:
+            parser.error("--output-format pcodec requires --cov-mode pooled-only")
+        from .archive import archive_writer, require_codec
+        try:
+            require_codec()
+        except ImportError as exc:
+            parser.error(str(exc))
+        open_table = archive_writer
+        table_suffix, other_suffix = ".stage1.pco", ".stage1.tsv.gz"
+    else:
+        open_table = functools.partial(gzip.open, mode='wt', compresslevel=OUTPUT_GZIP_LEVEL)
+        table_suffix, other_suffix = ".stage1.tsv.gz", ".stage1.pco"
     if geno_source is not None:
         # Batches come from a shared decoder and are processed synchronously, so
         # the shared buffer can be released as soon as this job has read it.
@@ -2511,6 +2563,16 @@ def main(argv=None, geno_source=None):
     covar_cols = parse_list_arg(args.covar_cols)
 
     use_multi = len(pheno_cols) > 1
+    out_prefixes = ([f"{args.out}.{sanitize_pheno_name(col)}" for col in pheno_cols]
+                    if use_multi else [args.out])
+    if args.output_format == 'pcodec' and len(set(out_prefixes)) != len(out_prefixes):
+        parser.error("phenotype names must give distinct archive output prefixes")
+    # Both table formats use the same named covariance sidecars. Reusing a
+    # prefix across formats could silently attach another run's covariance.
+    for prefix in out_prefixes:
+        if os.path.exists(prefix + other_suffix):
+            parser.error(f"{prefix + other_suffix} already uses this prefix's covariance files; "
+                         "choose a different --out prefix for the new scan")
     if args.panel_kernel and len(pheno_cols) > 1:
         # The panel kernel has no multi-phenotype counterpart. Now that it is the
         # default, fall back silently rather than failing a valid --pheno-cols run.
@@ -2596,6 +2658,13 @@ def main(argv=None, geno_source=None):
     # Setup output dir
     out_dir = os.path.dirname(args.out) or '.'
     os.makedirs(out_dir, exist_ok=True)
+    # Finish encoding and writing all sidecars before replacing a previous
+    # Pcodec run. Keep original basenames for the Sigma_0 metadata.
+    final_tables = [prefix + table_suffix for prefix in out_prefixes]
+    if args.output_format == 'pcodec':
+        staging_dir = Path(run_files.enter_context(TemporaryDirectory(dir=out_dir, prefix='.gmoq-')))
+        out_prefixes = [os.path.join(staging_dir, os.path.basename(prefix)) for prefix in out_prefixes]
+    out_tsv_list = [prefix + table_suffix for prefix in out_prefixes]
     
     if geno_source is not None:
         bgen_samples = geno_source.samples
@@ -2746,16 +2815,6 @@ def main(argv=None, geno_source=None):
     kernel_state = {}
     
     # Output setup
-    _sanitize_name = sanitize_pheno_name
-
-    out_prefixes = []
-    for col in pheno_cols:
-        if len(pheno_cols) == 1:
-            out_prefixes.append(args.out)
-        else:
-            out_prefixes.append(f"{args.out}.{_sanitize_name(col)}")
-
-    out_tsv_list = [f"{prefix}.stage1.tsv.gz" for prefix in out_prefixes]
     out_cov_list = [f"{prefix}.cov.gz" for prefix in out_prefixes]
     out_cov_scale_list = [f"{prefix}.cov.scale.gz" for prefix in out_prefixes]
     out_cov_meta_list = [f"{prefix}.cov.meta.json" for prefix in out_prefixes]
@@ -2790,8 +2849,6 @@ def main(argv=None, geno_source=None):
     G_batch = pipeline.batch_buffer
     batch_info = []
     
-    from contextlib import ExitStack
-
     total_compute = 0.0
     total_write = 0.0
     active_chr = None
@@ -2842,7 +2899,7 @@ def main(argv=None, geno_source=None):
         active_chr = variant_chr
 
     with ExitStack() as stack:
-        f_tsv_list = [stack.enter_context(gzip.open(path, 'wt', compresslevel=OUTPUT_GZIP_LEVEL)) for path in out_tsv_list]
+        f_tsv_list = [stack.enter_context(open_table(path)) for path in out_tsv_list]
         # Under --cov-mode pooled the per-SNP payload is not produced at all, so
         # its files are never created rather than created empty: an empty
         # .cov.gz would look to Stage 2 like a truncated jackknife payload.
@@ -3041,7 +3098,8 @@ def main(argv=None, geno_source=None):
             )
             continue
         m_path, s_path = write_sigma0(prefix, sigma0_by_chr[p_idx], sigma0_meta_list[p_idx])
-        logger.info("Wrote pooled covariance: %s, %s", m_path, s_path)
+        if args.output_format != 'pcodec':
+            logger.info("Wrote pooled covariance: %s, %s", m_path, s_path)
     log_mem(f"Sigma_0 compute time: {sigma0_seconds:.2f}s")
     for p_idx, meta_path in enumerate(out_cov_meta_list):
         cov_meta = build_cov_meta(
@@ -3055,6 +3113,8 @@ def main(argv=None, geno_source=None):
                        else None),
         )
         write_cov_meta(meta_path, cov_meta)
+    if args.output_format == 'pcodec':
+        _publish_pcodec_outputs(staging_dir, Path(out_dir))
     log_mem(
         f"Batch compute time: {total_compute:.1f}s, write time: {total_write:.1f}s, "
         f"batch total: {time.perf_counter() - t_batches:.1f}s"
@@ -3075,7 +3135,7 @@ def main(argv=None, geno_source=None):
         )
     log_mem(f"Dropped {skip_counter.non_biallelic} non-biallelic variants")
     log_mem(f"Done! {total_snps} SNPs in {elapsed:.1f}s ({total_snps/elapsed:.1f} SNPs/s)")
-    logger.info(f"Output: {', '.join(out_tsv_list)}")
+    logger.info(f"Output: {', '.join(final_tables)}")
 
 
 if __name__ == "__main__":

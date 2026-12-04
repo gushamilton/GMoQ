@@ -50,6 +50,7 @@ BGEN. Read it.
 | `--threads` | 1 | set to the number of physical cores |
 | `--blocks` | 1000 | jackknife blocks; use fewer (e.g. 100) below N of about 5,000 |
 | `--taus` | 45 from 0.02 to 0.98 | comma-separated quantile grid |
+| `--output-format` | `gzip` | `pcodec` stores the pooled-only table in a lossless archive |
 | `--loco-preds FILE` | | REGENIE step 1 `.loco` or `_pred.list`; added to the covariate basis |
 
 `gmoq-stage1 --help` lists every option.
@@ -76,12 +77,19 @@ analysis. Each line uses its own matched samples and produces the same output as
 | file | contents |
 |---|---|
 | `{out}.stage1.tsv.gz` | per SNP: `snp_id chr bp effect_allele other_allele`, `beta_tau_*` and `se_tau_*` for each quantile, and `d_resid`. With `--cov-mode pooled-only`, `z_tau_*` instead (`se_tau = sqrt(diag(Sigma_0) / d_resid)`, `beta_tau = z_tau * se_tau`; Stage 2 does this for you) |
+| `{out}.stage1.pco` | with `--output-format pcodec --cov-mode pooled-only`, a lossless archive of the same table, including variant identifiers, alleles, all printed Z scores and `d_resid` |
 | `{out}.sigma0.tsv.gz`, `{out}.sigma0.meta.json` | pooled cross-quantile covariance, used by Stage 2 by default |
 | `{out}.cov.gz`, `{out}.cov.scale.gz`, `{out}.cov.ids.tsv.gz`, `{out}.cov.meta.json` | per-SNP jackknife covariance, for Stage 2's `cov_source = "jackknife"` |
 
 Keep these files together; Stage 2 reads the sidecars next to the file you give it. Variants
 with more than two alleles, rsIDs with several BGEN records, and SNPs with minor allele count
 below 5 are skipped.
+
+To enable Pcodec, run `pip install '.[pcodec]'` from the `stage1` directory.
+Use a separate output prefix for each scan so that its table stays paired with
+its covariance files. Stage 2 accepts the archive directly when `gmoq-unpack`
+is on the R session's `PATH`. To extract a plain TSV yourself, run
+`gmoq-unpack results/chr22.stage1.pco results/chr22.stage1.tsv`.
 
 ## Python API
 
