@@ -115,6 +115,10 @@ More in [docs/INPUT_PREPARATION.md](docs/INPUT_PREPARATION.md).
 | `docs/` | user documentation ([index](docs/README.md)) and the 1000 Genomes example |
 | `stage2/NEWS.md` | changes; both packages share one version |
 
+## Paper and reproducibility
+
+Analysis scripts, aggregate summary results, figures and supplementary tables for *"Dissecting complex genetic effects and phenotype scale with the Genomic Method of Quantiles"* (Hamilton et al.) are in <https://github.com/gushamilton/gmoq-paper-code>.
+
 ## License
 
 MIT; see [LICENSE](LICENSE).
