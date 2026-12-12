@@ -135,7 +135,9 @@ def analysis_fingerprint(phenotype: str,
                          loco_scale_mode: Optional[str] = None,
                          loco_scale_factor: Optional[float] = None,
                          density_method: Optional[str] = None,
-                         loco_mode: Optional[str] = None) -> str:
+                         loco_mode: Optional[str] = None,
+                         response_mode: Optional[str] = None,
+                         thresholds: Optional[Sequence[float]] = None) -> str:
     """Stable hash over everything ``Sigma_0`` depends on but the genotype.
 
     Two Stage 1 artefacts with the same fingerprint were produced from the same
@@ -177,6 +179,12 @@ def analysis_fingerprint(phenotype: str,
     # Sigma_0, so it must not hash alike.
     if loco_mode is not None:
         payload["loco_mode"] = str(loco_mode)
+    # Added with experimental --mode cdf. Omitted for the default RIF path so
+    # every existing RIF fingerprint is byte-for-byte unchanged.
+    if response_mode is not None and str(response_mode) != "rif":
+        payload["response_mode"] = str(response_mode)
+    if thresholds is not None:
+        payload["thresholds"] = [round(float(c), 12) for c in thresholds]
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:32]
 
@@ -193,7 +201,9 @@ def build_sigma0_meta(phenotype: str,
                       loco_mode: Optional[str] = None,
                       package_version: Optional[str] = None,
                       matrix_file: Optional[str] = None,
-                      density_method: Optional[str] = None) -> dict:
+                      density_method: Optional[str] = None,
+                      response_mode: Optional[str] = None,
+                      thresholds: Optional[Sequence[float]] = None) -> dict:
     """Build the ``.sigma0.meta.json`` payload.
 
     Parameters
@@ -241,7 +251,7 @@ def build_sigma0_meta(phenotype: str,
             package_version = "unknown"
     covariates = [str(c) for c in covariates]
     chromosomes = [str(c) for c in chromosomes]
-    return {
+    meta = {
         "sigma0_meta_version": SIGMA0_META_VERSION,
         "package_version": str(package_version),
         "estimator": SIGMA0_ESTIMATOR,
@@ -265,9 +275,15 @@ def build_sigma0_meta(phenotype: str,
         "matrix_file": matrix_file,
         "fingerprint": analysis_fingerprint(
             phenotype, covariates, taus, n_samples, loco_predictor,
-            loco_scale_mode, loco_scale_factor, density_method, loco_mode
+            loco_scale_mode, loco_scale_factor, density_method, loco_mode,
+            response_mode=response_mode, thresholds=thresholds,
         ),
     }
+    if response_mode is not None and str(response_mode) != "rif":
+        meta["response_mode"] = str(response_mode)
+    if thresholds is not None:
+        meta["thresholds"] = [float(c) for c in thresholds]
+    return meta
 
 
 def sigma0_paths(prefix: str) -> Tuple[str, str]:

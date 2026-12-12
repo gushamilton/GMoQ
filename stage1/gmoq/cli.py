@@ -53,6 +53,8 @@ from . import core as _core
 from .core import (
     compute_rif,
     compute_rif_nuisance,
+    compute_cdf,
+    compute_cdf_nuisance,
     residualize,
     compute_block_scores,
     compute_block_scores_multi,
@@ -78,6 +80,9 @@ from .core import (
     require_cpp_extension,
     DENSITY_METHODS,
     DENSITY_METHOD_SILVERMAN_GAUSSIAN,
+    RESPONSE_MODES,
+    RESPONSE_MODE_RIF,
+    RESPONSE_MODE_CDF,
 )
 from .cov_meta import build_cov_meta, write_cov_meta
 from .pooled_cov import (
@@ -789,26 +794,36 @@ _RIF_NUISANCE: dict = {}
 
 def build_rif_residuals(y_values: dict[str, list[float] | np.ndarray], pheno_cols: list[str],
                         X: np.ndarray, taus: np.ndarray,
-                        density_method: str = DENSITY_METHOD_SILVERMAN_GAUSSIAN
+                        density_method: str = DENSITY_METHOD_SILVERMAN_GAUSSIAN,
+                        response_mode: str = RESPONSE_MODE_RIF,
+                        thresholds: Optional[np.ndarray] = None
                         ) -> tuple[list[np.ndarray], np.ndarray, list[np.ndarray]]:
-    """Compute residualized RIF matrices for one or more phenotypes."""
+    """Compute residualized Stage 1 response matrices (RIF or Direct CDF exceedance)."""
     log_mem(f"Residualizing phenotypes on {X.shape[1]} covariates...")
     Q, _ = np.linalg.qr(X)
 
     rif_resid_list = []
     q_tau_list = []
     for col in pheno_cols:
-        log_mem(f"Computing RIF matrix for {col}...")
-        t_rif = time.perf_counter()
         y = np.asarray(y_values[col], dtype=np.float64)
-        rif, q_tau, fhat = compute_rif(y, taus, density_method=density_method)
-        log_mem(f"RIF build for {col}: {time.perf_counter() - t_rif:.2f}s")
+        t_rif = time.perf_counter()
+        if response_mode == RESPONSE_MODE_CDF:
+            log_mem(f"Computing Direct CDF exceedance matrix for {col}...")
+            rif, q_tau, _ = compute_cdf(y, taus=taus, thresholds=thresholds)
+            fhat = np.ones(len(q_tau), dtype=np.float64)
+            taus_eff = np.asarray(taus, dtype=np.float64)
+            log_mem(f"Direct CDF build for {col}: {time.perf_counter() - t_rif:.2f}s")
+        else:
+            log_mem(f"Computing RIF matrix for {col}...")
+            rif, q_tau, fhat = compute_rif(y, taus, density_method=density_method)
+            taus_eff = np.asarray(taus, dtype=np.float64)
+            log_mem(f"RIF build for {col}: {time.perf_counter() - t_rif:.2f}s")
         rif_resid = rif - Q @ (Q.T @ rif)
         rif_resid_list.append(rif_resid)
         q_tau_list.append(q_tau)
-        # The fast block kernel can rebuild the RIF cross-products exactly from
-        # (y, q_tau, fhat); keyed on the residual array's identity.
-        _RIF_NUISANCE[id(rif_resid)] = (y, np.asarray(taus, dtype=np.float64), q_tau, fhat)
+        # The fast block kernel can rebuild the cross-products exactly from
+        # (y, q_tau, fhat); in CDF mode fhat=1 so the constant shift cancels in Q.
+        _RIF_NUISANCE[id(rif_resid)] = (y, taus_eff, q_tau, fhat)
 
     return rif_resid_list, Q, q_tau_list
 
@@ -2048,7 +2063,9 @@ def compute_chr_rif_residuals(pheno_cols: list[str], y_values_full: dict[str, np
                               chrom: Optional[str], valid_mask: np.ndarray,
                               loco_scales: Optional[dict[str, float]] = None,
                               density_method: str = DENSITY_METHOD_SILVERMAN_GAUSSIAN,
-                              loco_mode: str = LOCO_MODE_SUBTRACT
+                              loco_mode: str = LOCO_MODE_SUBTRACT,
+                              response_mode: str = RESPONSE_MODE_RIF,
+                              thresholds: Optional[np.ndarray] = None
                               ) -> tuple[list[np.ndarray], np.ndarray, list[np.ndarray]]:
     """Build residualized RIF matrices for a chromosome, handling LOCO per ``loco_mode``.
 
@@ -2092,7 +2109,9 @@ def compute_chr_rif_residuals(pheno_cols: list[str], y_values_full: dict[str, np
 
     rif_resid_list, q_chr, q_tau_list = build_rif_residuals(
         y_values_chr, pheno_cols, X_chr, taus,
-        density_method=density_method
+        density_method=density_method,
+        response_mode=response_mode,
+        thresholds=thresholds,
     )
     return rif_resid_list, q_chr, q_tau_list
 
@@ -2104,7 +2123,9 @@ def compute_chr_pooled_plans(pheno_cols: list[str], y_values_full: dict[str, np.
                              loco_scales: Optional[dict[str, float]] = None,
                              density_method: str = DENSITY_METHOD_SILVERMAN_GAUSSIAN,
                              loco_mode: str = LOCO_MODE_SUBTRACT,
-                             n_threads: int = 1):
+                             n_threads: int = 1,
+                             response_mode: str = RESPONSE_MODE_RIF,
+                             thresholds: Optional[np.ndarray] = None):
     """Build O(N) bin-prefix PooledBinPlans for a chromosome without allocating RIF."""
     if loco_predictions is None:
         y_values_chr = {col: y_values_full[col][valid_mask] for col in pheno_cols}
@@ -2133,7 +2154,10 @@ def compute_chr_pooled_plans(pheno_cols: list[str], y_values_full: dict[str, np.
     for col in pheno_cols:
         t_plan = time.perf_counter()
         y = np.asarray(y_values_chr[col], dtype=np.float64)
-        q_tau, fhat = compute_rif_nuisance(y, taus, density_method=density_method)
+        if response_mode == RESPONSE_MODE_CDF:
+            q_tau, fhat, _ = compute_cdf_nuisance(y, taus=taus, thresholds=thresholds)
+        else:
+            q_tau, fhat = compute_rif_nuisance(y, taus, density_method=density_method)
         plan = make_pooled_bin_plan(
             y, taus, Q_chr, q_tau=q_tau, fhat=fhat, n_threads=n_threads
         )
@@ -2444,6 +2468,19 @@ def _main(argv, geno_source, run_files):
     default_taus = ",".join([f"{t:.3f}" for t in np.linspace(0.02, 0.98, 45)])
     parser.add_argument('--taus', default=default_taus,
                         help='Comma-separated tau values (default: 45 taus from 0.02 to 0.98)')
+    parser.add_argument('--mode', '--response-mode', dest='response_mode',
+                        choices=list(RESPONSE_MODES), default=RESPONSE_MODE_RIF,
+                        help="Stage 1 response representation. 'rif' (default) runs "
+                             "Recentered Influence Function quantile regression. "
+                             "'cdf' (experimental) runs direct cumulative exceedance "
+                             "regression S_ik = 1(Y_i > c_k) without KDE density division, "
+                             "preserving exact monotone scale invariance and supporting "
+                             "censored/point-mass traits via --thresholds.")
+    parser.add_argument('--thresholds', default=None,
+                        help="Comma-separated strictly increasing numeric thresholds "
+                             "c_1,...,c_K for experimental --mode cdf (e.g. LOD walls or "
+                             "ordinal cutpoints). Single-phenotype only; overrides --taus "
+                             "for threshold placement.")
     parser.add_argument('--density-method', choices=DENSITY_METHODS,
                         default=DENSITY_METHOD_SILVERMAN_GAUSSIAN,
                         help='Kernel for the Stage 1 RIF density (default: '
@@ -2557,17 +2594,39 @@ def _main(argv, geno_source, run_files):
 
     if not args.pheno_col and not args.pheno_cols:
         parser.error("Provide --pheno-col or --pheno-cols")
-    
-    # Parse taus
-    taus = np.array([float(t) for t in args.taus.split(',')])
-    T = len(taus)
+
+    if args.thresholds is not None and args.response_mode != RESPONSE_MODE_CDF:
+        parser.error("--thresholds requires --mode cdf")
+
+    # Parse thresholds (optional, --mode cdf only) or taus
+    thresholds = None
+    if args.thresholds is not None:
+        try:
+            thresholds = np.array([float(c) for c in args.thresholds.split(',')], dtype=np.float64)
+        except ValueError as exc:
+            parser.error(f"Invalid --thresholds value: {exc}")
+        if thresholds.size == 0 or np.any(~np.isfinite(thresholds)):
+            parser.error("--thresholds must be a non-empty list of finite numbers")
+        if thresholds.size > 1 and np.any(np.diff(thresholds) <= 0):
+            parser.error("--thresholds must be strictly increasing")
+        taus = np.linspace(0.02, 0.98, thresholds.size)  # replaced by empirical CDF after sample match
+        T = int(thresholds.size)
+    else:
+        taus = np.array([float(t) for t in args.taus.split(',')])
+        T = len(taus)
     try:
         args.blocks = resolve_n_blocks(args.blocks, T, flag="--blocks")
     except ValueError as exc:
         parser.error(str(exc))
-    
-    log_mem(f"Starting G-MoQ Stage 1 (taus={T}, blocks={args.blocks}, "
-            f"density_method={args.density_method})")
+
+    if args.response_mode == RESPONSE_MODE_CDF:
+        log_mem(
+            f"Starting G-MoQ Stage 1 [EXPERIMENTAL --mode cdf] "
+            f"(thresholds={T}, blocks={args.blocks}, no KDE density division)"
+        )
+    else:
+        log_mem(f"Starting G-MoQ Stage 1 (taus={T}, blocks={args.blocks}, "
+                f"density_method={args.density_method})")
     t_start = time.time()
     t_load = time.perf_counter()
     
@@ -2575,6 +2634,8 @@ def _main(argv, geno_source, run_files):
         pheno_cols = [c.strip() for c in args.pheno_cols.split(',') if c.strip()]
     else:
         pheno_cols = [args.pheno_col]
+    if thresholds is not None and len(pheno_cols) > 1:
+        parser.error("--thresholds supports a single phenotype per run")
     covar_cols = parse_list_arg(args.covar_cols)
 
     use_multi = len(pheno_cols) > 1
@@ -2771,18 +2832,25 @@ def _main(argv, geno_source, run_files):
     #
     # The --loco-preds path does the same via compute_chr_rif_residuals; the call
     # below is that same function with no LOCO adjustment.
+    if thresholds is not None:
+        # Derive empirical CDF levels on the matched analysis sample for column labels and metadata.
+        y_matched_0 = np.asarray(y_values_full[pheno_cols[0]][valid_mask], dtype=np.float64)
+        taus = np.mean(y_matched_0[:, None] <= thresholds[None, :], axis=0).astype(np.float64)
+
     use_pooled_bin = (args.cov_mode == COV_MODE_POOLED_ONLY and not args.exact_kernel)
     if use_pooled_bin:
         pooled_plan_list, Q, q_tau_list = compute_chr_pooled_plans(
             pheno_cols, y_values_full, X_full, taus, None, None, valid_mask,
-            density_method=args.density_method, n_threads=args.threads
+            density_method=args.density_method, n_threads=args.threads,
+            response_mode=args.response_mode, thresholds=thresholds,
         )
         RIF_resid_list = None
     else:
         pooled_plan_list = None
         RIF_resid_list, Q, q_tau_list = compute_chr_rif_residuals(
             pheno_cols, y_values_full, X_full, taus, None, None, valid_mask,
-            density_method=args.density_method
+            density_method=args.density_method,
+            response_mode=args.response_mode, thresholds=thresholds,
         )
 
     # Pooled cross-quantile covariance, Sigma_0 = Psi_r' Psi_r / n, accumulated
@@ -2889,14 +2957,16 @@ def _main(argv, geno_source, run_files):
             pooled_plan_list, Q, q_tau_list = compute_chr_pooled_plans(
                 pheno_cols, y_values_full, X_full, taus, loco_predictions, variant_chr, valid_mask,
                 loco_scales, density_method=args.density_method,
-                loco_mode=args.loco_mode, n_threads=args.threads
+                loco_mode=args.loco_mode, n_threads=args.threads,
+                response_mode=args.response_mode, thresholds=thresholds,
             )
             RIF_resid_list = None
         else:
             RIF_resid_list, Q, q_tau_list = compute_chr_rif_residuals(
                 pheno_cols, y_values_full, X_full, taus, loco_predictions, variant_chr, valid_mask,
                 loco_scales, density_method=args.density_method,
-                loco_mode=args.loco_mode
+                loco_mode=args.loco_mode,
+                response_mode=args.response_mode, thresholds=thresholds,
             )
         if args.sigma0:
             t_s0 = time.perf_counter()
@@ -3101,7 +3171,11 @@ def _main(argv, geno_source, run_files):
             covariate_basis_rank=int(X_full.shape[1] + (
                 1 if (loco_predictions is not None
                       and args.loco_mode == LOCO_MODE_COVARIATE) else 0)),
-            density_method=args.density_method,
+            density_method=(None if args.response_mode == RESPONSE_MODE_CDF
+                            else args.density_method),
+            response_mode=(RESPONSE_MODE_CDF if args.response_mode == RESPONSE_MODE_CDF
+                           else None),
+            thresholds=thresholds,
         ))
     for p_idx, prefix in enumerate(out_prefixes):
         if not args.sigma0:
@@ -3136,11 +3210,16 @@ def _main(argv, geno_source, run_files):
             if not sigma0_by_chr[p_idx]:
                 continue
             s0_raw = next(iter(sigma0_by_chr[p_idx].values()))
-            sd0 = np.sqrt(np.maximum(np.diag(s0_raw), 1e-15))
-            s0_corr = s0_raw / np.outer(sd0, sd0)
-            y_arr = np.asarray(y_values[col], dtype=np.float64)
-            c_grid = np.quantile(y_arr, taus)
-            p_exceed = 1.0 - np.asarray(taus, dtype=np.float64)
+            y_arr = np.asarray(y_values_full[col][valid_mask], dtype=np.float64)
+            if args.response_mode == RESPONSE_MODE_CDF:
+                c_grid = np.asarray(q_tau_list[p_idx], dtype=np.float64)
+                p_exceed = np.mean(y_arr[:, None] > c_grid[None, :], axis=0)
+                s0_for_store = s0_raw
+            else:
+                sd0 = np.sqrt(np.maximum(np.diag(s0_raw), 1e-15))
+                s0_for_store = s0_raw / np.outer(sd0, sd0)
+                c_grid = np.quantile(y_arr, taus)
+                p_exceed = 1.0 - np.asarray(taus, dtype=np.float64)
             final_prefix = os.path.join(out_dir, os.path.basename(out_prefixes[p_idx]))
             store_dir = Path(f"{final_prefix}.gmoq")
             convert_stage1_to_gmoq(
@@ -3150,7 +3229,7 @@ def _main(argv, geno_source, run_files):
                 n_total=int(len(y_arr)),
                 c_grid=c_grid,
                 p_exceed=p_exceed,
-                s0_cdf=s0_corr,
+                s0_cdf=s0_for_store,
             )
             logger.info("Wrote .gmoq v1.0 store: %s", store_dir)
     log_mem(

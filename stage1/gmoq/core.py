@@ -38,6 +38,16 @@ DENSITY_METHODS = (
     DENSITY_METHOD_FOURTH_ORDER_GAUSSIAN,
 )
 
+# Stage 1 response modes. "rif" is the default Recentered Influence Function
+# quantile regression path. "cdf" is an experimental direct cumulative
+# exceedance mode using S_ik = 1(Y_i > c_k) without KDE density division.
+RESPONSE_MODE_RIF = "rif"
+RESPONSE_MODE_CDF = "cdf"
+RESPONSE_MODES = (
+    RESPONSE_MODE_RIF,
+    RESPONSE_MODE_CDF,
+)
+
 ALLOW_NUMPY_FALLBACK = False
 NUMPY_FALLBACK_WARNING = (
     "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"
@@ -366,6 +376,95 @@ def compute_rif(Y: np.ndarray, taus: np.ndarray,
         RIF[:, t] = q_tau[t] + (taus[t] - indicator) / fhat[t]
 
     return RIF, q_tau, fhat
+
+
+def compute_cdf_nuisance(Y: np.ndarray,
+                         taus: Optional[np.ndarray] = None,
+                         thresholds: Optional[np.ndarray] = None
+                         ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute thresholds, unit density weights, and empirical quantile levels for Direct CDF mode.
+
+    In Direct CDF mode the Stage 1 response is the binary exceedance indicator
+    ``S_ik = 1(Y_i > c_k)`` with no kernel density division (equivalent to
+    setting ``fhat = 1`` in the RIF residualisation).
+
+    Parameters
+    ----------
+    Y : array (N,)
+        Finite phenotype values.
+    taus : array (K,), optional
+        Quantile levels strictly inside ``(0, 1)``. Used to define empirical
+        thresholds ``c_k = Q(tau_k)`` when ``thresholds`` is not provided.
+    thresholds : array (K,), optional
+        Explicit strictly increasing finite thresholds ``c_1 < ... < c_K``
+        (for example, limit-of-detection walls or ordinal category cutpoints).
+        When provided, overrides ``taus`` for threshold placement.
+
+    Returns
+    -------
+    c_grid : array (K,)
+        Threshold values ``c_1, ..., c_K``.
+    fhat : array (K,)
+        Unit weights ``np.ones(K)`` (no density division).
+    taus_eff : array (K,)
+        Quantile levels (either ``taus`` or the empirical ``mean(Y <= c_k)``
+        when explicit ``thresholds`` are supplied).
+    """
+    Y = np.asarray(Y, dtype=np.float64)
+    if Y.ndim != 1 or Y.size < 2 or not np.all(np.isfinite(Y)):
+        raise ValueError("Y must be a finite one-dimensional array with at least two values")
+
+    if thresholds is not None:
+        c_grid = np.asarray(thresholds, dtype=np.float64)
+        if c_grid.ndim != 1 or c_grid.size == 0 or np.any(~np.isfinite(c_grid)):
+            raise ValueError("thresholds must be a non-empty finite one-dimensional array")
+        if c_grid.size > 1 and np.any(np.diff(c_grid) <= 0):
+            raise ValueError("thresholds must be strictly increasing")
+        taus_eff = np.mean(Y[:, None] <= c_grid[None, :], axis=0).astype(np.float64)
+    else:
+        if taus is None:
+            raise ValueError("Either taus or thresholds must be provided")
+        taus_arr = np.asarray(taus, dtype=np.float64)
+        if (taus_arr.ndim != 1 or taus_arr.size == 0
+                or np.any(~np.isfinite(taus_arr))
+                or np.any((taus_arr <= 0) | (taus_arr >= 1))):
+            raise ValueError("taus must be a non-empty one-dimensional array strictly inside (0, 1)")
+        c_grid = np.quantile(Y, taus_arr, method='median_unbiased')
+        taus_eff = taus_arr
+
+    fhat = np.ones(c_grid.size, dtype=np.float64)
+    return c_grid, fhat, taus_eff
+
+
+def compute_cdf(Y: np.ndarray,
+                taus: Optional[np.ndarray] = None,
+                thresholds: Optional[np.ndarray] = None
+                ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute the Direct CDF cumulative exceedance matrix ``S_ik = 1(Y_i > c_k)``.
+
+    Parameters
+    ----------
+    Y : array (N,)
+        Finite phenotype values.
+    taus : array (K,), optional
+        Quantile levels strictly inside ``(0, 1)`` (ignored if ``thresholds`` is given).
+    thresholds : array (K,), optional
+        Explicit strictly increasing finite thresholds ``c_1 < ... < c_K``.
+
+    Returns
+    -------
+    S : array (N, K)
+        Binary exceedance matrix with ``S[i, k] = 1.0`` if ``Y[i] > c_grid[k]`` else ``0.0``.
+    c_grid : array (K,)
+        Threshold values ``c_1, ..., c_K``.
+    p_exceed : array (K,)
+        Empirical exceedance probabilities ``mean(Y > c_k)``.
+    """
+    c_grid, _, _ = compute_cdf_nuisance(Y, taus=taus, thresholds=thresholds)
+    Y_arr = np.asarray(Y, dtype=np.float64)
+    S = (Y_arr[:, None] > c_grid[None, :]).astype(np.float64)
+    p_exceed = np.mean(S, axis=0).astype(np.float64)
+    return S, c_grid, p_exceed
 
 
 def residualize(Y: np.ndarray, X: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -977,7 +1076,9 @@ def run_stage1(G: np.ndarray, Y: np.ndarray,
                n_blocks: Optional[int] = None,
                seed: int = 42,
                n_threads: int = 1,
-               allow_numpy_fallback: bool = False) -> dict:
+               allow_numpy_fallback: bool = False,
+               response_mode: str = RESPONSE_MODE_RIF,
+               thresholds: Optional[np.ndarray] = None) -> dict:
     """
     Run full Stage 1 quantile GWAS pipeline.
     
@@ -1011,14 +1112,28 @@ def run_stage1(G: np.ndarray, Y: np.ndarray,
     set_numpy_fallback_allowed(allow_numpy_fallback)
     require_cpp_extension("run_stage1")
 
+    if response_mode not in RESPONSE_MODES:
+        raise ValueError(f"response_mode must be one of {RESPONSE_MODES}, got {response_mode!r}")
+    if thresholds is not None and response_mode != RESPONSE_MODE_CDF:
+        raise ValueError("thresholds may only be supplied when response_mode='cdf'")
+
     N, M = G.shape
-    T = len(taus)
+    if response_mode == RESPONSE_MODE_CDF:
+        c_grid, _, taus_eff = compute_cdf_nuisance(Y, taus=taus, thresholds=thresholds)
+        T = len(c_grid)
+    else:
+        T = len(taus)
+        taus_eff = np.asarray(taus, dtype=np.float64)
     n_blocks = resolve_n_blocks(n_blocks, T, flag="n_blocks")
     check_blocks_vs_samples(n_blocks, N, flag="n_blocks")
     
-    # Compute RIF
-    logger.info(f"Computing RIF matrix for {T} taus...")
-    RIF, q_tau, fhat = compute_rif(Y, taus)
+    # Compute Stage 1 response matrix (RIF or Direct CDF exceedance)
+    if response_mode == RESPONSE_MODE_CDF:
+        logger.info(f"Computing Direct CDF exceedance matrix for {T} thresholds...")
+        RIF, q_tau, _ = compute_cdf(Y, taus=taus, thresholds=thresholds)
+    else:
+        logger.info(f"Computing RIF matrix for {T} taus...")
+        RIF, q_tau, fhat = compute_rif(Y, taus)
     
     # Setup covariates
     if covariates is None:
@@ -1062,7 +1177,8 @@ def run_stage1(G: np.ndarray, Y: np.ndarray,
         'se': ses,
         'covariances': covariances,
         'q_tau': q_tau,
-        'taus': taus,
+        'taus': taus_eff,
+        'response_mode': response_mode,
         'n_blocks': n_blocks,
         'n_blocks_nonempty': n_blocks_nonempty,
         'd_resid': d_resid,
