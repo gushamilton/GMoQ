@@ -146,6 +146,8 @@ SIGMA0_META_VERSION_MAX <- 2L
       loco_scale_mode     = .json_string(txt, "loco_scale_mode"),
       loco_scale_factor   = .json_number(txt, "loco_scale_factor"),
       density_method      = .json_string(txt, "density_method"),
+      response_mode       = .json_string(txt, "response_mode"),
+      thresholds          = .json_number_array(txt, "thresholds"),
       chromosomes         = .json_string_array(txt, "chromosomes"),
       fingerprint         = .json_string(txt, "fingerprint")
     )

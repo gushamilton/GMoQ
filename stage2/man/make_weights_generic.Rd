@@ -8,7 +8,7 @@ make_weights_generic(
   taus,
   q_tau,
   dist_cdf,
-  dist_pdf,
+  dist_pdf = NULL,
   params,
   grad_funcs,
   tiny = 1e-12,
@@ -16,7 +16,8 @@ make_weights_generic(
   stage1_density = NULL,
   stage1_columns = "gamma",
   unit_sum = NULL,
-  identity_tol = 1e-06
+  identity_tol = 1e-06,
+  response_mode = c("rif", "cdf")
 )
 }
 \arguments{
@@ -66,6 +67,10 @@ warning. Not checked when \code{NULL} (default).}
 
 \item{identity_tol}{Tolerance for \code{unit_sum}; the default \code{1e-6}
 allows for finite-difference gradients (\code{\link{make_fd_grad}}).}
+
+\item{response_mode}{Stage 1 response representation: \code{"rif"} (default)
+divides \code{-dF/dtheta} by \code{dist_pdf}; \code{"cdf"} (experimental)
+returns \code{-dF/dtheta} directly (\code{dist_pdf} may be \code{NULL}).}
 }
 \value{
 A T x K numeric matrix of weights with columns named by parameter.

@@ -16,7 +16,8 @@ make_weights_normal_mixture(
   tiny = 1e-12,
   density = NULL,
   stage1_density = NULL,
-  identity_tol = 1e-08
+  identity_tol = 1e-08,
+  response_mode = c("rif", "cdf")
 )
 }
 \arguments{
@@ -58,6 +59,12 @@ are checked), or the path of a Stage 1 density JSON
 
 \item{identity_tol}{Tolerance for the \eqn{W_1 + W_2 = 1} check under
 \code{"hybrid"}.}
+
+\item{response_mode}{Stage 1 response representation: \code{"rif"} (default)
+divides CDF derivatives by density to map RIF quantile slopes; \code{"cdf"}
+(experimental) skips the density division and returns direct exceedance
+derivatives \eqn{W = -\partial F / \partial\theta} for Stage 1 runs with
+\code{--mode cdf} (no \code{stage1_density} required).}
 }
 \value{
 A numeric matrix (\code{T x K}) with column names:

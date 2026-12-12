@@ -15,7 +15,8 @@ make_weights_normal_mixture_vqtl(
   tiny = 1e-12,
   density = NULL,
   stage1_density = NULL,
-  identity_tol = 1e-08
+  identity_tol = 1e-08,
+  response_mode = c("rif", "cdf")
 )
 }
 \arguments{
@@ -38,6 +39,10 @@ required unless \code{density = "model"}. Under \code{"hybrid"} only the
 \code{gamma} column is divided by the Stage 1 density; the mean and sd
 columns (component share times a location or scale score) keep the model
 pdf, so \code{beta_mu1 + beta_mu2 = 1} still holds.}
+
+\item{response_mode}{Stage 1 response representation: \code{"rif"} (default)
+or \code{"cdf"} (experimental direct exceedance derivatives; no
+\code{stage1_density} required).}
 }
 \value{
 A T x 5 numeric matrix \code{W} with columns:

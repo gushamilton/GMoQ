@@ -43,6 +43,11 @@
 #'   \code{\link{stage1_kde_density}}.
 #' @param identity_tol Tolerance for the \eqn{W_1 + W_2 = 1} check under
 #'   \code{"hybrid"}.
+#' @param response_mode Stage 1 response representation: \code{"rif"} (default)
+#'   divides CDF derivatives by density to map RIF quantile slopes; \code{"cdf"}
+#'   (experimental) skips the density division and returns direct exceedance
+#'   derivatives \eqn{W = -\partial F / \partial\theta} for Stage 1 runs with
+#'   \code{--mode cdf} (no \code{stage1_density} required).
 #'
 #' @return A numeric matrix (\code{T x K}) with column names:
 #'   \itemize{
@@ -79,16 +84,36 @@ make_weights_normal_mixture <- function(
   tiny = 1e-12,
   density = NULL,
   stage1_density = NULL,
-  identity_tol = 1e-8
+  identity_tol = 1e-8,
+  response_mode = c("rif", "cdf")
 ) {
   stopifnot(length(taus) == length(q_tau))
-  density <- .resolve_density_mode(density, has_membership = isTRUE(include_membership))
+  response_mode <- match.arg(response_mode)
   Tt <- length(taus)
 
   F1 <- pnorm(q_tau, mean = mu1, sd = sd1)
   f1 <- dnorm(q_tau, mean = mu1, sd = sd1)
   F2 <- pnorm(q_tau, mean = mu2, sd = sd2)
   f2 <- dnorm(q_tau, mean = mu2, sd = sd2)
+
+  if (response_mode == "cdf") {
+    W1 <- p1 * f1
+    W2 <- (1 - p1) * f2
+    if (isTRUE(include_membership)) {
+      Wp <- -(p1 * (1 - p1)) * (F1 - F2)
+      W  <- cbind(Wp, W1, W2)
+      colnames(W) <- c("gamma", "beta_1", "beta_2")
+    } else {
+      W  <- cbind(W1, W2)
+      colnames(W) <- c("beta_1", "beta_2")
+    }
+    rownames(W) <- paste0("tau", taus)
+    storage.mode(W) <- "double"
+    attr(W, "response_mode") <- "cdf"
+    return(W)
+  }
+
+  density <- .resolve_density_mode(density, has_membership = isTRUE(include_membership))
 
   f  <- pmax(p1 * f1 + (1 - p1) * f2, tiny)
   # Density for the location columns (f_loc) and for the membership column
@@ -142,6 +167,8 @@ make_weights_normal_mixture <- function(
 #' @param mu Baseline mean of Y. Unused, for the same reason; kept for the
 #'   interface.
 #' @param sd Baseline standard deviation of Y.
+#' @param response_mode Stage 1 response representation: \code{"rif"} (default)
+#'   or \code{"cdf"} (experimental direct exceedance derivatives).
 #'
 #' @return A T x 2 numeric matrix W with columns:
 #'   \itemize{
@@ -159,10 +186,24 @@ make_weights_vqtl <- function(
   taus,
   q_tau,
   mu,
-  sd
+  sd,
+  response_mode = c("rif", "cdf")
 ) {
   stopifnot(length(taus) == length(q_tau))
+  response_mode <- match.arg(response_mode)
   if (sd <= 0) stop("sd must be positive.")
+
+  if (response_mode == "cdf") {
+    f_q      <- dnorm(q_tau, mean = mu, sd = sd)
+    W_mu     <- f_q
+    W_sigma2 <- f_q * ((q_tau - mu) / (2 * sd^2))
+    W <- cbind(W_mu, W_sigma2)
+    colnames(W) <- c("beta_mu", "beta_sigma2")
+    rownames(W) <- paste0("tau", taus)
+    storage.mode(W) <- "double"
+    attr(W, "response_mode") <- "cdf"
+    return(W)
+  }
 
   z_tau <- qnorm(taus)  # baseline standard normal quantiles
 
@@ -221,6 +262,9 @@ make_weights_vqtl <- function(
 #'   \code{gamma} column is divided by the Stage 1 density; the mean and sd
 #'   columns (component share times a location or scale score) keep the model
 #'   pdf, so \code{beta_mu1 + beta_mu2 = 1} still holds.
+#' @param response_mode Stage 1 response representation: \code{"rif"} (default)
+#'   or \code{"cdf"} (experimental direct exceedance derivatives; no
+#'   \code{stage1_density} required).
 #'
 #' @return A T x 5 numeric matrix \code{W} with columns:
 #'   \code{c("gamma","beta_mu1","beta_mu2","beta_sigma1","beta_sigma2")}.
@@ -249,16 +293,33 @@ make_weights_normal_mixture_vqtl <- function(
   tiny = 1e-12,
   density = NULL,
   stage1_density = NULL,
-  identity_tol = 1e-8
+  identity_tol = 1e-8,
+  response_mode = c("rif", "cdf")
 ) {
   stopifnot(length(taus) == length(q_tau))
-  density <- .resolve_density_mode(density, has_membership = TRUE)
+  response_mode <- match.arg(response_mode)
 
   # Component pdfs and cdfs
   f1 <- dnorm(q_tau, mean = mu1, sd = sd1)
   F1 <- pnorm(q_tau, mean = mu1, sd = sd1)
   f2 <- dnorm(q_tau, mean = mu2, sd = sd2)
   F2 <- pnorm(q_tau, mean = mu2, sd = sd2)
+
+  if (response_mode == "cdf") {
+    W_gamma  <- -(p1 * (1 - p1)) * (F1 - F2)
+    W_mu1    <- p1 * f1
+    W_mu2    <- (1 - p1) * f2
+    W_sigma1 <- p1 * f1 * (q_tau - mu1) / sd1
+    W_sigma2 <- (1 - p1) * f2 * (q_tau - mu2) / sd2
+    W <- cbind(W_gamma, W_mu1, W_mu2, W_sigma1, W_sigma2)
+    colnames(W) <- c("gamma","beta_mu1","beta_mu2","beta_sigma1","beta_sigma2")
+    rownames(W) <- paste0("tau", taus)
+    storage.mode(W) <- "double"
+    attr(W, "response_mode") <- "cdf"
+    return(W)
+  }
+
+  density <- .resolve_density_mode(density, has_membership = TRUE)
 
   # Mixture density (guarded)
   f <- pmax(p1 * f1 + (1 - p1) * f2, tiny)
@@ -357,6 +418,9 @@ make_fd_grad <- function(param, dist_cdf, eps = 1e-6) {
 #'   warning. Not checked when \code{NULL} (default).
 #' @param identity_tol Tolerance for \code{unit_sum}; the default \code{1e-6}
 #'   allows for finite-difference gradients (\code{\link{make_fd_grad}}).
+#' @param response_mode Stage 1 response representation: \code{"rif"} (default)
+#'   divides \code{-dF/dtheta} by \code{dist_pdf}; \code{"cdf"} (experimental)
+#'   returns \code{-dF/dtheta} directly (\code{dist_pdf} may be \code{NULL}).
 #'
 #' @return A T x K numeric matrix of weights with columns named by parameter.
 #'   A non-"model" \code{density} adds the attributes described in
@@ -385,19 +449,39 @@ make_fd_grad <- function(param, dist_cdf, eps = 1e-6) {
 #'
 #' @export
 make_weights_generic <- function(
-  taus, q_tau, dist_cdf, dist_pdf,
+  taus, q_tau, dist_cdf, dist_pdf = NULL,
   params, grad_funcs,
   tiny = 1e-12,
   density = NULL,
   stage1_density = NULL,
   stage1_columns = "gamma",
   unit_sum = NULL,
-  identity_tol = 1e-6
+  identity_tol = 1e-6,
+  response_mode = c("rif", "cdf")
 ) {
   stopifnot(length(taus) == length(q_tau))
+  response_mode <- match.arg(response_mode)
+  Tt <- length(taus)
+
+  if (response_mode == "cdf") {
+    W <- matrix(NA_real_, nrow = Tt, ncol = length(grad_funcs))
+    colnames(W) <- names(grad_funcs)
+    rownames(W) <- paste0("tau", taus)
+    for (j in seq_along(grad_funcs)) {
+      gfun <- grad_funcs[[j]]
+      dF   <- vapply(q_tau, function(q) gfun(q, params), numeric(1))
+      W[, j] <- -dF
+    }
+    storage.mode(W) <- "double"
+    attr(W, "response_mode") <- "cdf"
+    return(W)
+  }
+
+  if (is.null(dist_pdf)) {
+    stop("`dist_pdf` is required when response_mode = \"rif\".", call. = FALSE)
+  }
   density <- .resolve_density_mode(
     density, has_membership = any(names(grad_funcs) %in% stage1_columns))
-  Tt <- length(taus)
   f  <- pmax(dist_pdf(q_tau, params), tiny)
 
   s1 <- NULL

@@ -25,10 +25,13 @@ export(read_stage1_density)
 export(residualise_dispersion)
 export(stage1_kde_density)
 export(weight_density_mode)
+export(weight_response_mode)
 importFrom(Rcpp,sourceCpp)
-importFrom(stats,dnorm)
-importFrom(stats,lm.fit)
-importFrom(stats,pnorm)
-importFrom(stats,qnorm)
-importFrom(stats,quantile)
+importFrom(stats,
+  dnorm,
+  lm.fit,
+  pnorm,
+  qnorm,
+  quantile
+)
 useDynLib(gmoq, .registration = TRUE)

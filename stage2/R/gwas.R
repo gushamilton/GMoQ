@@ -1020,6 +1020,7 @@ param_gwas_from_file <- function(
       require_covariates = require_covariates,
       require_n_samples = require_n_samples
     )
+    .check_response_mode_compatible(W, pooled$meta, what = "W")
     cov_data <- pooled$cov_data
     message("Pooled covariance: Sigma_0 on chromosome(s) ",
             paste(pooled$meta$chromosomes, collapse = ", "), ", ",
@@ -1319,12 +1320,19 @@ param_gwas_multi_from_file <- function(
              call. = FALSE)
       }
     }
-    cov_data <- .pooled_tau_cov(
+    pooled <- .pooled_tau_cov(
       sigma0_file = sigma0_file,
       chr = stage1_dt$chr,
       d_resid = if (N_EFF_COLUMN %in% names(stage1_dt)) as.numeric(stage1_dt[[N_EFF_COLUMN]]) else NULL,
       taus = taus
-    )$cov_data
+    )
+    for (i in seq_along(W_list)) {
+      nm <- if (is.null(names(W_list)) || !nzchar(names(W_list)[i])) i else
+        paste0("\"", names(W_list)[i], "\"")
+      .check_response_mode_compatible(W_list[[i]], pooled$meta,
+                                      what = paste0("W_list[[", nm, "]]"))
+    }
+    cov_data <- pooled$cov_data
   } else if (se_mode == "tau_cov") {
     if (is.null(cov_file)) {
       stop("se_mode = 'tau_cov' requires cov_file.")

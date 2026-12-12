@@ -4,7 +4,7 @@
 \alias{make_weights_vqtl}
 \title{Build tau-by-2 weights for Normal mean/variance perturbations}
 \usage{
-make_weights_vqtl(taus, q_tau, mu, sd)
+make_weights_vqtl(taus, q_tau, mu, sd, response_mode = c("rif", "cdf"))
 }
 \arguments{
 \item{taus}{Numeric vector of quantile levels (length T).}
@@ -17,6 +17,9 @@ recommended). Only its length is checked: the Normal weights depend on
 interface.}
 
 \item{sd}{Baseline standard deviation of Y.}
+
+\item{response_mode}{Stage 1 response representation: \code{"rif"} (default)
+or \code{"cdf"} (experimental direct exceedance derivatives).}
 }
 \value{
 A T x 2 numeric matrix W with columns:

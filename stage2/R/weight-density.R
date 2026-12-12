@@ -28,6 +28,9 @@
 #' @keywords internal
 WEIGHT_DENSITY_MODES <- c("model", "hybrid", "stage1")
 
+#' @keywords internal
+WEIGHT_RESPONSE_MODES <- c("rif", "cdf")
+
 #' Provenance labels for the weight density modes
 #'
 #' The strings the paper pipeline records as \code{density_weight_mode}.
@@ -285,4 +288,50 @@ weight_density_mode <- function(W, label = FALSE) {
          want, "\"; refusing mismatched weights.", call. = FALSE)
   }
   invisible(got)
+}
+
+#' Which Stage 1 response representation a weight matrix was built for
+#'
+#' Reads the \code{response_mode} attribute recorded by weight builders when
+#' constructed with \code{response_mode = "cdf"} (experimental direct
+#' cumulative exceedance weights \eqn{W = -\partial F / \partial\theta}).
+#' Matrices without the attribute were built for the default RIF quantile
+#' representation and report \code{"rif"}.
+#'
+#' @param W A weight matrix, or a list with a matrix \code{W}.
+#' @return \code{"rif"} or \code{"cdf"}.
+#' @export
+weight_response_mode <- function(W) {
+  M <- if (is.list(W) && !is.null(W$W)) W$W else W
+  a <- attr(M, "response_mode", exact = TRUE)
+  if (is.null(a) && is.list(W) && !is.null(W$provenance$response_mode)) {
+    a <- W$provenance$response_mode
+  }
+  if (is.null(a) || (length(a) == 1L && is.na(a))) return("rif")
+  a <- as.character(a)
+  if (length(a) != 1L || !(a %in% WEIGHT_RESPONSE_MODES)) {
+    stop("Unrecognised response_mode attribute: ", paste(a, collapse = ", "),
+         call. = FALSE)
+  }
+  a
+}
+
+## Refuse pairing a Stage 1 CDF scan with RIF weights or vice versa.
+.check_response_mode_compatible <- function(W, s0_meta, what = "W") {
+  if (is.null(s0_meta)) return(invisible(NULL))
+  s1_mode <- s0_meta$response_mode
+  if (is.null(s1_mode) || length(s1_mode) != 1L || is.na(s1_mode) || !nzchar(as.character(s1_mode))) {
+    s1_mode <- "rif"
+  } else {
+    s1_mode <- as.character(s1_mode)
+  }
+  w_mode <- weight_response_mode(W)
+  if (!identical(s1_mode, w_mode)) {
+    stop("Refusing mismatched response_mode: Stage 1 Sigma_0 metadata records ",
+         "response_mode = \"", s1_mode, "\" but ", what, " was built with ",
+         "response_mode = \"", w_mode, "\". Build ", what, " with response_mode = \"",
+         s1_mode, "\" so Stage 1 effects and Stage 2 weights live in the same space.",
+         call. = FALSE)
+  }
+  invisible(w_mode)
 }
