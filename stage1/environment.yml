@@ -16,3 +16,4 @@ dependencies:
   - pip
   - pip:
       - bgen==1.9.7     # the BGEN reader Stage 1 uses
+      - pgenlib>=0.95.2  # test the optional PLINK 2 input path

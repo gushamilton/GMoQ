@@ -220,6 +220,13 @@ def residual_sum_squares(G: np.ndarray, Q: np.ndarray) -> np.ndarray:
     return np.einsum("ij,ij->j", R, R)
 
 
+def assign_blocks(seed: int, n_blocks: int, n_samples: int) -> np.ndarray:
+    """Preserve the historical MT19937 sequence independently for every analysis."""
+    # np.random.seed followed by randint shares state between concurrent jobs.
+    # Keep the original integer draw before the cast for byte-level compatibility.
+    return np.random.RandomState(seed).randint(0, n_blocks, n_samples).astype(np.int32)
+
+
 def count_nonempty_blocks(block_ids: np.ndarray, n_blocks: int, flag: str = "--blocks") -> int:
     """Number of jackknife blocks that actually received a sample.
 
@@ -582,7 +589,8 @@ def make_pooled_bin_plan(Y: np.ndarray, taus: np.ndarray, Q: np.ndarray,
 def compute_pooled_binned(G: np.ndarray, plan,
                           min_mac: float = 5.0, min_var: float = 1e-8,
                           n_threads: int = 1,
-                          rowmap: Optional[np.ndarray] = None):
+                          rowmap: Optional[np.ndarray] = None, *,
+                          pgen_raw: bool = False):
     """O(N) bin-prefix pooled Stage 1 kernel using a prebuilt :func:`make_pooled_bin_plan`.
 
     ``rowmap`` (optional) gives, for each of the plan's samples, its row in ``G``,
@@ -596,6 +604,9 @@ def compute_pooled_binned(G: np.ndarray, plan,
         )
     G_f = np.asfortranarray(G, dtype=np.float64)
     rm = None if rowmap is None else np.ascontiguousarray(rowmap, dtype=np.int64)
+    if pgen_raw:
+        # Internal path. Input must be an unmodified pgenlib dosage buffer.
+        return cpp_ext.stage1_pooled_bin_pgen(G_f, plan, min_mac, min_var, int(n_threads), rm)
     return cpp_ext.stage1_pooled_bin_fast(G_f, plan, min_mac, min_var, int(n_threads), rm)
 
 
@@ -1031,8 +1042,7 @@ def run_stage1(G: np.ndarray, Y: np.ndarray,
     RIF_resid, Q = residualize(RIF, X)
     
     # Assign blocks
-    np.random.seed(seed)
-    block_ids = np.random.randint(0, n_blocks, N).astype(np.int32)
+    block_ids = assign_blocks(seed, n_blocks, N)
     n_blocks_nonempty = count_nonempty_blocks(block_ids, n_blocks, flag="n_blocks")
     
     # Compute block scores
