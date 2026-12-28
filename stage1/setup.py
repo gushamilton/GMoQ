@@ -222,6 +222,24 @@ class BuildExt(build_ext):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def _build_blood(self, ext):
+        # Opt in at build time. Keep the generated header and archive out of
+        # the source package. The private runtime prefix avoids symbol collisions.
+        out = os.path.abspath(self.build_temp)
+        os.makedirs(out, exist_ok=True)
+        lib = os.path.join(out, "libgmoq_blood.a")
+        compiler = shutil.which("blood")
+        if not compiler:
+            raise RuntimeError("GMOQ_BUILD_BLOOD=1 requires blood on PATH (tested with 0.0.25)")
+        subprocess.run([compiler, "build", "gmoq", "--release", "--emit", "staticlib",
+                        "--rt-prefix", "gmoq_blood", "--emit-header",
+                        os.path.join(out, "gmoq_blood.h"), "-o", lib],
+                       cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), "blood"),
+                       check=True)
+        ext.include_dirs.append(out)
+        ext.extra_objects.append(lib)
+        ext.define_macros.append(("GMOQ_HAVE_BLOOD", "1"))
+
     def build_extensions(self):
         # Remove -Wstrict-prototypes (not valid for C++)
         if '-Wstrict-prototypes' in self.compiler.compiler_so:
@@ -237,6 +255,9 @@ class BuildExt(build_ext):
                 'thread. On macOS: conda install -c conda-forge cxx-compiler llvm-openmp '
                 '(or brew install libomp), then reinstall. ***\n\n')
         for ext in self.extensions:
+            if os.environ.get("GMOQ_BUILD_BLOOD") == "1":
+                self._build_blood(ext)
+                self.force = True
             if flags is not None:
                 ext.extra_compile_args = ext.extra_compile_args + flags[0]
                 ext.extra_link_args = ext.extra_link_args + flags[1]

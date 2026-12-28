@@ -1,3 +1,8 @@
+# gmoq 0.9.0.9001 (experimental)
+
+* Optional Blood dosage scan for Stage 1 with `--cov-mode pooled-only --blood`.
+  The default build and estimator continue to use C++. Stage 2 is unchanged.
+
 # gmoq 0.9.0
 
 * Stage 1 can write a lossless Pcodec archive with `--cov-mode pooled-only

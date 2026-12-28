@@ -114,3 +114,34 @@ python -m pytest stage1/tests -q
 ```
 
 How the method works: [../docs/METHOD.md](../docs/METHOD.md).
+
+## Optional Blood scan (experimental branch)
+
+For pooled-only analyses, the native extension can use Blood for the per-SNP
+pass over genotypes that counts observations, accumulates shifted dosage
+sums and sums of squares, and records sums and missing counts by phenotype
+quantile bin. C++ still handles genotype decoding, QC decisions, prefix sums,
+covariate projection and final slopes. Python still builds the plan and writes
+the output. The default build needs no Blood compiler.
+
+To try it on Linux x86-64 with AVX2/BMI2, use an isolated environment with
+the [usual dependencies](../docs/BUILD.md) and [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+on PATH. Check the release checksum. The following commands start in the
+repository root. Run the same pooled command with and without `--blood`
+using separate output prefixes.
+
+```bash
+(cd stage1/blood && blood check && blood test --engine vm && blood lint)
+GMOQ_BUILD_BLOOD=1 python -m pip install --no-cache-dir ./stage1
+python -c 'from gmoq import core; assert core.cpp_ext.HAVE_BLOOD'
+python -m pytest -q stage1/tests
+gmoq-stage1 --bgen data/chr22.bgen --pheno pheno.txt --pheno-col bmi \
+  --covar covar.txt --out results/trial --threads 4 --cov-mode pooled-only --blood
+```
+
+The static library is linked at build time. The flag requires a Blood-enabled
+build and rejects `--exact-kernel` and `--no-bin-kernel`. It does not implement
+jackknife covariance. For Python, pass `blood=True` to `compute_pooled_binned`
+in `gmoq.core`. Remove the option to use C++ in the same build. Use a fresh
+build directory or force a rebuild to switch build configurations. Keep the
+compiler and development build outside production environments until verified.

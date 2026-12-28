@@ -1637,11 +1637,17 @@ PYBIND11_MODULE(_stage1_cpp, m) {
         .def_readonly("K", &gmoq_pooled::PooledBinPlan::K)
         .def_readonly("has_intercept", &gmoq_pooled::PooledBinPlan::has_intercept);
 
+#ifdef GMOQ_HAVE_BLOOD
+    m.attr("HAVE_BLOOD") = true;
+#else
+    m.attr("HAVE_BLOOD") = false;
+#endif
     m.def("stage1_pooled_bin_fast", &gmoq_pooled::pooled_bin_fast,
           "O(N) bin-prefix pooled Stage 1 kernel using a prebuilt PooledBinPlan",
           py::arg("G"), py::arg("plan"),
           py::arg("min_mac") = 5.0, py::arg("min_var") = 1e-8,
-          py::arg("n_threads") = 1, py::arg("rowmap") = py::none());
+          py::arg("n_threads") = 1, py::arg("rowmap") = py::none(),
+          py::arg("blood") = false);
 
     m.def("stage1_finalize_block_scores_static", &stage1_finalize_block_scores_impl<true>,
           "Experimental fused stage1 finalization with static scheduling",

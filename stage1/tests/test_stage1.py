@@ -697,3 +697,85 @@ def test_jobs_failure_before_sample_registration_exits(data, tmp_path):
     assert result.returncode != 0
     assert "Phenotype column 'missing' not found" in result.stderr
     assert not (tmp_path / "job0.cov.meta.json").exists()
+
+
+def test_blood_requires_explicit_compatible_options(data, tmp_path, capsys, monkeypatch):
+    args = _stage1_args(data, tmp_path / "bad", "--blood")
+    with pytest.raises(SystemExit):
+        cli.main(args)
+    assert "--blood requires --cov-mode pooled-only" in capsys.readouterr().err
+    args += ["--cov-mode", "pooled-only"]
+    for other in ("--exact-kernel", "--no-bin-kernel"):
+        with pytest.raises(SystemExit):
+            cli.main(args + [other])
+        assert "--blood conflicts" in capsys.readouterr().err
+    monkeypatch.setattr(core.cpp_ext, "HAVE_BLOOD", False, raising=False)
+    with pytest.raises(SystemExit):
+        cli.main(args)
+    assert "GMOQ_BUILD_BLOOD=1" in capsys.readouterr().err
+
+
+requires_blood = pytest.mark.skipif(
+    not getattr(core.cpp_ext, "HAVE_BLOOD", False), reason="requires GMOQ_BUILD_BLOOD=1"
+)
+
+
+@requires_blood
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("adjust", [False, True])
+def test_blood_scan(threads, mapped, adjust):
+    rng = np.random.default_rng(222)
+    n = 503
+    rows = rng.permutation(n + 17)[:n] if mapped else None
+    source = rng.uniform(0, 2, size=(n + 17 if mapped else n, 21))
+    source[rng.random(source.shape) < .07] = np.nan
+    g = source[rows] if mapped else source
+    g[:, 0] = np.nan
+    g[:, 1] = 0
+    g[:, 2] = 1
+    g[:, 3] = np.inf
+    g[:99, 3] = np.arange(99) % 3
+    g[:, 4] = np.nan
+    g[-100:, 4] = np.arange(100) % 3
+    g[:6, 5] = -np.inf
+    g[:, 6:8] = 0
+    g[:4, 6] = 1
+    g[:5, 7] = 1
+    if mapped:
+        source[rows] = g
+    y = rng.normal(size=n).round(1)
+    taus = np.array([.5, .02, .98, .25, .75])
+    x = np.ones((n, 1))
+    if adjust:
+        x = np.column_stack((x, rng.standard_normal((n, 3))))
+    q = np.linalg.qr(x)[0]
+    plan = core.make_pooled_bin_plan(y, taus, q)
+    ref = core.compute_pooled_binned(source, plan, rowmap=rows)
+    beta, d = core.compute_pooled_binned(source, plan, rowmap=rows, n_threads=threads,
+                                         blood=True)
+    for result, expected in zip((beta, d), ref):
+        np.testing.assert_array_equal(np.isfinite(result), np.isfinite(expected))
+        np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_array_equal(np.isfinite(d[:8]), [0, 0, 0, 0, 1, 1, 0, 1])
+    # Direct least squares on the dense RIF matrix, independent of the bin scan.
+    quant = np.quantile(y, taus, method="median_unbiased")
+    h = 1.06 * np.std(y) * n ** (-.2)
+    density = np.exp(-.5 * ((y[:, None] - quant) / h) ** 2).mean(axis=0) / (h * np.sqrt(2*np.pi))
+    rif = quant + (taus - (y[:, None] <= quant)) / density
+    for j in np.flatnonzero(np.isfinite(d)):
+        v = g[:, j].copy()
+        valid = np.isfinite(v)
+        v[~valid] = v[valid].mean()
+        expected = np.linalg.lstsq(np.column_stack((x, v)), rif, rcond=None)[0][-1]
+        np.testing.assert_allclose(beta[j], expected, rtol=1e-11, atol=1e-11)
+
+
+@requires_blood
+def test_blood_cli_files(data, tmp_path):
+    for engine, flags in (("cpp", []), ("blood", ["--blood"])):
+        cli.main(_stage1_args(data, tmp_path / engine, "--cov-mode", "pooled-only",
+                              "--threads", "2", "--batch-size", "2", *flags))
+    for suffix in (".stage1.tsv.gz", ".sigma0.tsv.gz"):
+        with gzip.open(tmp_path / ("cpp" + suffix)) as a, gzip.open(tmp_path / ("blood" + suffix)) as b:
+            assert a.read() == b.read()

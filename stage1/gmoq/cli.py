@@ -1936,7 +1936,8 @@ def _process_batch(G_view, RIF_resid_list, Q, block_ids, batch_info, args, use_m
         t_compute = time.perf_counter()
         if pooled_plan_list is not None:
             pooled_list = [
-                compute_pooled_binned(G_view, plan, n_threads=args.threads, rowmap=rowmap)
+                compute_pooled_binned(G_view, plan, n_threads=args.threads, rowmap=rowmap,
+                                      blood=args.blood)
                 for plan in pooled_plan_list
             ]
         else:
@@ -2410,6 +2411,9 @@ def _main(argv, geno_source, run_files):
                              'absolute, SEs ~2e-15 relative). Use this to reproduce historical '
                              'output byte for byte; it is about 5x slower.')
     parser.set_defaults(exact_kernel=False)
+    parser.add_argument('--blood', action='store_true',
+                        help='Experimental Blood dosage scan (requires a Blood-enabled build '
+                             'and --cov-mode pooled-only).')
     parser.add_argument('--panel-width', dest='panel_width', type=int, default=0,
                         help='SNPs carried through one sweep of the fast kernel. 0 (default) '
                              'means the whole batch, which streams the residualised RIF matrix '
@@ -2520,6 +2524,14 @@ def _main(argv, geno_source, run_files):
     parser.set_defaults(pipeline=True)
     
     args = parser.parse_args(argv)
+    if args.blood:
+        if args.exact_kernel or not args.bin_kernel:
+            parser.error("--blood conflicts with --exact-kernel and --no-bin-kernel")
+        if not args.jobs and args.cov_mode != COV_MODE_POOLED_ONLY:
+            parser.error("--blood requires --cov-mode pooled-only")
+        if not getattr(_core.cpp_ext, "HAVE_BLOOD", False):
+            parser.error("--blood requires a build with GMOQ_BUILD_BLOOD=1")
+        log_mem("Blood dosage scan enabled for pooled-only Stage 1")
     if not args.jobs:
         missing = [o for o, v in (("--pheno", args.pheno), ("--out", args.out)) if not v]
         if missing:

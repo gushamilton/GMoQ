@@ -46,6 +46,11 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef GMOQ_HAVE_BLOOD
+#include <atomic>
+#include "gmoq_blood.h"
+#endif
+
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -367,8 +372,12 @@ inline py::tuple pooled_bin_fast(
     double min_mac,
     double min_var,
     int n_threads,
-    py::object rowmap_obj
+    py::object rowmap_obj,
+    bool blood
 ) {
+#ifndef GMOQ_HAVE_BLOOD
+    if (blood) throw std::runtime_error("Rebuild Stage 1 with GMOQ_BUILD_BLOOD=1.");
+#endif
     auto G_buf = G_arr.request();
     if (G_buf.ndim != 2) throw std::runtime_error("G must be 2-D.");
     const size_t N_src = static_cast<size_t>(G_buf.shape[0]);
@@ -430,51 +439,76 @@ inline py::tuple pooled_bin_fast(
     // gc_dot_I_all stored in sorted-tau order only when Pass 2 is needed.
     std::vector<double> gc_dot_I_all(need_q ? (M * T) : 0, 0.0);
 
+#ifdef GMOQ_HAVE_BLOOD
+    std::atomic<bool> blood_failed{false};
+#endif
     // Pass 1: single sequential scan per SNP for MAC filter, mean, shifted ||g_c||^2,
     // and O(N) bin-prefix sums g_c^T I[:, st] for all T quantiles at once.
     #pragma omp parallel
     {
         std::vector<double> bsum(T + 1);
         std::vector<uint32_t> bmiss(T + 1);
+#ifdef GMOQ_HAVE_BLOOD
+        const bool entered = blood && gmoq_blood_thread_enter() == 0;
+        if (blood && !entered) blood_failed.store(true);
+#endif
 
         #pragma omp for schedule(static)
         for (int64_t j = 0; j < static_cast<int64_t>(M); j++) {
             const size_t jj = static_cast<size_t>(j);
             const double* __restrict__ col = G_ptr + jj * N_src;
 
-            // Find first finite value for shift-stable one-pass variance.
-            size_t first = 0;
-            if (rowmap == nullptr) {
-                while (first < N && !std::isfinite(col[first])) first++;
-            } else {
-                while (first < N && !std::isfinite(col[rowmap[first]])) first++;
-            }
-            if (N - first < 100) continue;
-            const double g0 = col[rowmap == nullptr ? first : static_cast<size_t>(rowmap[first])];
-
-            std::fill(bsum.begin(), bsum.end(), 0.0);
-            std::fill(bmiss.begin(), bmiss.end(), 0u);
-            for (size_t i = 0; i < first; i++) bmiss[bin_ptr[i]]++;
-
             size_t n_valid = 0;
-            double d_sum = 0.0;
-            double d_sum2 = 0.0;
-            const auto accumulate = [&](size_t i, double v) {
-                const size_t b = static_cast<size_t>(bin_ptr[i]);
-                if (std::isfinite(v)) {
-                    const double dv = v - g0;
-                    d_sum += dv;
-                    d_sum2 += dv * dv;
-                    bsum[b] += dv;
-                    n_valid++;
-                } else {
-                    bmiss[b]++;
+            double g0 = 0.0, d_sum = 0.0, d_sum2 = 0.0;
+#ifdef GMOQ_HAVE_BLOOD
+            if (blood) {
+                if (!entered) continue;
+                double stats[4];
+                const auto code = gmoq_scan(col, N_src, bin_ptr, N, rowmap, rowmap ? N : 0,
+                                            bsum.data(), T + 1, bmiss.data(), T + 1, stats, 4);
+                const auto trap = gmoq_blood_last_trap_code();
+                if (code != 1 || trap != 0) {
+                    blood_failed.store(true);
+                    continue;
                 }
-            };
-            if (rowmap == nullptr) {
-                for (size_t i = first; i < N; i++) accumulate(i, col[i]);
-            } else {
-                for (size_t i = first; i < N; i++) accumulate(i, col[rowmap[i]]);
+                g0 = stats[0];
+                n_valid = static_cast<size_t>(stats[1]);
+                d_sum = stats[2];
+                d_sum2 = stats[3];
+            } else
+#endif
+            {
+                // Find first finite value for shift-stable one-pass variance.
+                size_t first = 0;
+                if (rowmap == nullptr) {
+                    while (first < N && !std::isfinite(col[first])) first++;
+                } else {
+                    while (first < N && !std::isfinite(col[rowmap[first]])) first++;
+                }
+                if (N - first < 100) continue;
+                g0 = col[rowmap == nullptr ? first : static_cast<size_t>(rowmap[first])];
+
+                std::fill(bsum.begin(), bsum.end(), 0.0);
+                std::fill(bmiss.begin(), bmiss.end(), 0u);
+                for (size_t i = 0; i < first; i++) bmiss[bin_ptr[i]]++;
+
+                const auto accumulate = [&](size_t i, double v) {
+                    const size_t b = static_cast<size_t>(bin_ptr[i]);
+                    if (std::isfinite(v)) {
+                        const double dv = v - g0;
+                        d_sum += dv;
+                        d_sum2 += dv * dv;
+                        bsum[b] += dv;
+                        n_valid++;
+                    } else {
+                        bmiss[b]++;
+                    }
+                };
+                if (rowmap == nullptr) {
+                    for (size_t i = first; i < N; i++) accumulate(i, col[i]);
+                } else {
+                    for (size_t i = first; i < N; i++) accumulate(i, col[rowmap[i]]);
+                }
             }
             if (n_valid < 100) continue;
 
@@ -511,7 +545,14 @@ inline py::tuple pooled_bin_fast(
                 }
             }
         }
+#ifdef GMOQ_HAVE_BLOOD
+        if (entered) gmoq_blood_thread_leave();
+#endif
     }
+#ifdef GMOQ_HAVE_BLOOD
+    // Exceptions cannot cross an OpenMP parallel region.
+    if (blood_failed.load()) throw std::runtime_error("Blood dosage scan failed or trapped.");
+#endif
 
     if (need_q) {
         std::vector<size_t> kept;
