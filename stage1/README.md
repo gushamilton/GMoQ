@@ -72,13 +72,35 @@ its own quantile cutpoints, densities, bin sums and covariance. The two
 output prefixes in this example are `results/chr22.height` and
 `results/chr22.weight`.
 
-**All requested columns must be observed on a row for that row to enter
-the fit.** Check the matched sample count. Even two traits with the same
-number of observations can have different participants. To retain each
-trait's eligible sample, use separate jobs for different missingness
-patterns, grouping compatible columns with `--pheno-cols` within a job.
-Large groups still need memory for each phenotype and output buffers.
-Try a small group first and measure memory and throughput on your system.
+**By default, all requested columns must be observed on a row for that
+row to enter the fit.** To retain the eligible participants for each
+trait when measurements are missing, add `--per-trait-samples`.
+
+```bash
+gmoq-stage1 --bgen data/chr22.bgen --bgen-decoder native \
+  --pheno pheno.txt --pheno-cols height,weight,bmi --per-trait-samples \
+  --covar covar.txt --cov-mode pooled-only --threads 4 --out results/chr22
+```
+
+Stage 1 applies the shared keep list and covariate exclusions, then groups
+traits with exactly the same observed rows. Equal sample counts alone do
+not establish a match. The groups share a genotype pass. Each group matches
+its own participants to the genotype file and fits its own covariate basis.
+Check the matched counts in the log or each trait's `.sigma0.meta.json`.
+For comparisons that require identical participants, keep the default.
+
+This option uses the numeric table reader. Use unique phenotype FIDs,
+numeric traits and covariates, and `NA` for missing values. It requires
+`--cov-mode pooled-only` and indexed native BGEN or `--pfile`. For LOCO
+or separate covariates and keep lists, use `--jobs` instead.
+
+Each distinct sample needs a worker and a separate covariate basis. Each
+trait also needs its own buffers. Start with a small panel and measure peak
+memory. Stage 1 stops before allocating group designs if the number of
+groups exceeds the larger of 8 and `--threads`. Split the panel or set
+`--max-sample-groups` to an explicit limit for your machine.
+
+### Separate analysis options in one pass
 
 Each phenotype can have its own sample list, covariates and LOCO file. Put one analysis per
 line in a text file, with the options that differ, and give the shared options once:

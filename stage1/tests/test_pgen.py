@@ -214,3 +214,48 @@ def test_store_requires_one_pooled_covariance(pfile, tmp_path, capsys):
     with pytest.raises(ValueError, match="one chromosome at a time"):
         run(pfile, "multi", "--gmoq-store", "--loco-preds", str(loco))
     assert not (tmp_path/"multi.gmoq").exists()
+
+
+@pytest.mark.parametrize("mode", ["different", "identical", "single"])
+def test_per_trait_pgen_sample_matching(pfile, tmp_path, monkeypatch, mode):
+    import json
+
+    table = tmp_path / "panel"
+    with table.open("w") as f:
+        print("FID IID a b", file=f)
+        # Preserve the shuffled order and zero-padded keys of the fixture.
+        for j, row in enumerate((tmp_path / "ph.txt").read_text().splitlines()[1:]):
+            fid, iid, value = row.split()
+            print(fid, iid, "NA" if j < 6 else value,
+                  "NA" if j < (6 if mode == "identical" else 13) else -float(value), file=f)
+        print("unmatched z 0.7 -1", file=f)
+
+    common = ["--pfile", str(pfile[0]), "--pheno", str(table), "--cov-mode", "pooled-only",
+              "--blocks", "60", "--threads", "2", "--batch-size", "4"]
+    cols = ["a"] if mode == "single" else ["a", "b"]
+    reads = []
+    batches = PgenSource.batches
+
+    def count(self, *args, **kwargs):
+        reads.append(len(args[0]))
+        yield from batches(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PgenSource, "batches", count)
+        cli.main(common + ["--pheno-cols", ",".join(cols), "--per-trait-samples",
+                           "--out", str(tmp_path / "combined")])
+    assert reads == [269]
+    for col in cols:
+        prefix = "combined" if mode == "single" else f"combined.{col}"
+        solo = tmp_path / "solo" / prefix
+        cli.main(common + ["--pheno-col", col, "--out", str(solo)])
+        for suffix in (".stage1.tsv.gz", ".sigma0.tsv.gz", ".sigma0.meta.json", ".cov.meta.json"):
+            a = tmp_path / (prefix + suffix)
+            b = solo.parent / a.name
+            if suffix.endswith(".gz"):
+                with gzip.open(a) as x, gzip.open(b) as y:
+                    assert x.read() == y.read()
+            else:
+                assert json.loads(a.read_text()) == json.loads(b.read_text())
+        expected = 262 if mode == "different" and col == "b" else 269
+        assert json.loads((tmp_path / (prefix + ".sigma0.meta.json")).read_text())["n_samples"] == expected

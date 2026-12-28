@@ -729,7 +729,8 @@ def _input_float(s):
     return np.nan if s == "NA" else float(s)
 
 
-def _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_cols, read_table):
+def _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_cols, read_table,
+                         *, per_trait=False):
     """CLI fast path without LOCO. Retain phenotype order and drop reason priority."""
     pheno = read_table(pheno_file, pheno_cols)
     ids, y, names = pheno.ids, pheno.values, pheno.names
@@ -740,8 +741,11 @@ def _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_co
     else:
         keep = np.ones(len(ids), dtype=bool)
     dropped, suspect = Counter(), Counter()
-    missing = pheno.missing
-    dropped["with a missing (NA) phenotype"] = int(np.count_nonzero(keep & missing))
+    # In per-trait mode keep the union until common exclusions have been
+    # applied. Each group will select its own observed rows in phenotype order.
+    missing = np.isnan(y).all(axis=1) if per_trait else pheno.missing
+    reason = "missing all requested phenotypes" if per_trait else "with a missing (NA) phenotype"
+    dropped[reason] = int(np.count_nonzero(keep & missing))
     keep &= ~missing
     if covar_file:
         cov = read_table(covar_file, covar_cols, covariates=True)
@@ -784,7 +788,10 @@ def _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_co
                 if count:
                     suspect[(col, code)] += int(count)
     _warn_dropped_and_suspect(+dropped, suspect)
-    log_mem(f"Loaded {len(ids)} samples with valid phenotypes (numeric table reader)")
+    if per_trait:
+        log_mem(f"Loaded {len(ids)} samples with at least one observed phenotype")
+    else:
+        log_mem(f"Loaded {len(ids)} samples with valid phenotypes (numeric table reader)")
     return ids, [], values, X, list(covar_cols)
 
 
@@ -2393,9 +2400,6 @@ def run_jobs(argv: list, args) -> None:
     reused only once every job has released it.
     """
     import shlex
-    import threading
-    import queue as _queue
-    from concurrent.futures import CancelledError, Future
 
     shared = _strip_jobs_option(argv)
     with open(args.jobs) as fh:
@@ -2408,7 +2412,22 @@ def run_jobs(argv: list, args) -> None:
             if opt in toks or any(t.startswith(opt + '=') for t in toks):
                 raise ValueError(f"{opt} is shared by all jobs; give it on the command line, "
                                  f"not in the jobs file (line: {ln!r})")
+
+    def execute(j, geno, threads):
+        job_argv = shared + shlex.split(job_lines[j]) + ['--threads', str(threads)]
+        main(job_argv, geno_source=geno)
+
+    return _run_shared(args, job_lines, execute)
+
+
+def _run_shared(args, job_lines, execute):
+    """Run one analysis per sample group on the same decoded batches."""
+    import threading
+    import queue as _queue
+    from concurrent.futures import CancelledError, Future
+
     J = len(job_lines)
+    mode = "--per-trait-samples" if args.per_trait_samples else "--jobs"
     snp_list = load_snps_list(args.snps) if args.snps else None
     if args.pfile:
         from .pgen import PgenSource
@@ -2422,11 +2441,11 @@ def run_jobs(argv: list, args) -> None:
             seek_variants=args.seek_variants, whole_native=args.bgen_decoder == BGEN_DECODER_NATIVE)
         reason = native_bgen_decoder_reason(args.bgen, variants)
         if reason is not None:
-            raise ValueError(f"--jobs needs the native BGEN decoder: {reason}")
+            raise ValueError(f"{mode} needs the native BGEN decoder: {reason}")
     n_file = len(bgen_samples)
     per_job_threads = max(1, int(args.threads) // J)
     kind = "PGEN" if args.pfile else "BGEN"
-    log_mem(f"--jobs: {J} analyses share one {kind} pass "
+    log_mem(f"{mode}: {J} analyses share one {kind} pass "
             f"({per_job_threads} kernel thread(s) each)")
 
     sample_index = _index_genotype_samples(bgen_samples, kind)
@@ -2489,11 +2508,10 @@ def run_jobs(argv: list, args) -> None:
             raise ValueError("non-standard numeric table")
         return table
 
-    def run_one(j, line):
-        job_argv = shared + shlex.split(line) + ['--threads', str(per_job_threads)]
+    def run_one(j):
         try:
             geno = _JobGenotypes(bgen_samples, sample_index, read_table, functools.partial(source, j))
-            main(job_argv, geno_source=geno)
+            execute(j, geno, per_job_threads)
         except CancelledError:
             pass  # The failing job or reader reports the cause.
         except BaseException as exc:
@@ -2503,10 +2521,10 @@ def run_jobs(argv: list, args) -> None:
                 cond.notify_all()
             if not matched[j].done():
                 matched[j].set_result(None)
-            logger.exception(f"--jobs analysis {j + 1} failed: {line}")
+            logger.exception(f"{mode} analysis {j + 1} failed: {job_lines[j]}")
 
-    threads = [threading.Thread(target=run_one, args=(j, ln), name=f"job{j + 1}")
-               for j, ln in enumerate(job_lines)]
+    threads = [threading.Thread(target=run_one, args=(j,), name=f"job{j + 1}")
+               for j in range(J)]
     for t in threads:
         t.start()
 
@@ -2535,7 +2553,7 @@ def run_jobs(argv: list, args) -> None:
                 rowmaps.append(rows)
             else:
                 rowmaps.append(np.searchsorted(union, rows))
-        log_mem(f"--jobs: decoding {len(union)} of {n_file} {kind} sample rows")
+        log_mem(f"{mode}: decoding {len(union)} of {n_file} {kind} sample rows")
         if args.batch_size is None:
             from .pgen import default_width
             args.batch_size = default_width(len(union))
@@ -2571,9 +2589,83 @@ def run_jobs(argv: list, args) -> None:
     failed = [(j, e) for j, e in enumerate(errors) if e is not None]
     if failed:
         j, e = failed[0]
-        raise RuntimeError(f"{len(failed)} of {J} --jobs analyses failed; first: "
+        raise RuntimeError(f"{len(failed)} of {J} {mode} analyses failed; first: "
                            f"line {j + 1}: {e}") from e
-    log_mem(f"--jobs: all {J} analyses finished")
+    log_mem(f"{mode}: all {J} analyses finished")
+
+
+def _trait_inputs(args, columns):
+    """Read one numeric panel. Group by actual rows after shared exclusions."""
+    ids, _, values, x, covariates = _load_numeric_inputs(
+        args.pheno, columns, args.covar, args.keep, parse_list_arg(args.covar_cols),
+        _read_numeric_table, per_trait=True)
+    if len(set(ids)) != len(ids):
+        raise ValueError("--per-trait-samples needs unique phenotype FIDs")
+    masks = {}
+    for col in columns:
+        if np.isinf(values[col]).any():
+            raise ValueError(f"Infinite phenotype values for {col}")
+        present = ~np.isnan(values[col])
+        if not present.any():
+            raise ValueError(f"No eligible samples for phenotype {col}")
+        # Exact bytes, never just the count. Equal-sized groups can be disjoint.
+        masks.setdefault(np.packbits(present).tobytes(), []).append(col)
+
+    # Every distinct sample needs a worker and its own padded covariate
+    # basis. Catch accidental high-cardinality panels before copying X.
+    limit = args.max_sample_groups if args.max_sample_groups is not None else max(8, args.threads)
+    if len(masks) > limit:
+        raise ValueError(f"Found {len(masks)} distinct samples (limit {limit}). "
+                         "Split the phenotype panel or raise --max-sample-groups "
+                         "if memory and worker limits allow.")
+    if len(masks) > max(1, args.threads):
+        logger.warning("%d sample groups share %d requested threads. Each group has its own "
+                       "worker and covariate basis. Use fewer columns if memory is limited.",
+                       len(masks), args.threads)
+    inputs = {}
+    for cols in masks.values():
+        present = ~np.isnan(values[cols[0]])
+        if present.all():
+            rows, y, design = ids, {c: values[c] for c in cols}, x
+        else:
+            rows = [ids[i] for i in np.flatnonzero(present)]
+            y = {c: values[c][present] for c in cols}
+            design = x[present]
+        inputs[','.join(cols)] = (rows, [], y, design, covariates)
+        log_mem(f"--per-trait-samples: {len(rows)} eligible before genotype matching "
+                f"for {','.join(cols)}")
+    return inputs
+
+
+def _run_trait_samples(args, parser):
+    """Keep each trait's observed sample and stable output prefix across groups."""
+    if not args.pheno_cols or args.pheno_col:
+        parser.error("--per-trait-samples requires --pheno-cols alone")
+    if args.cov_mode != COV_MODE_POOLED_ONLY or args.loco_preds:
+        parser.error("--per-trait-samples requires --cov-mode pooled-only without LOCO")
+    if args.bgen and (not args.seek_variants or args.bgen_decoder == BGEN_DECODER_BGEN or
+                      (not args.snps and args.bgen_decoder != BGEN_DECODER_NATIVE)):
+        parser.error("--per-trait-samples needs indexed native BGEN or --pfile")
+    columns = [c.strip() for c in args.pheno_cols.split(',')]
+    if (not all(columns) or {'FID', 'IID'}.intersection(columns)
+            or len(set(map(sanitize_pheno_name, columns))) != len(columns)):
+        parser.error("--per-trait-samples needs distinct, nonempty phenotype output names")
+    groups = _trait_inputs(args, columns)
+    labels = list(groups)
+
+    def execute(j, geno, threads):
+        child = argparse.Namespace(**vars(args))
+        child.threads = threads
+        child.pheno_cols = labels[j]
+        if len(columns) > 1 and ',' not in labels[j]:
+            child.out += '.' + sanitize_pheno_name(labels[j])
+        # Release each group's input arrays as soon as setup has consumed them.
+        with ExitStack() as files:
+            return _run_analysis(child, parser, geno, files, groups.pop(labels[j]))
+
+    if len(groups) == 1:
+        return execute(0, None, args.threads)
+    return _run_shared(args, labels, execute)
 
 
 def main(argv=None, geno_source=None):
@@ -2599,7 +2691,14 @@ def _main(argv, geno_source, run_files):
                         help='Name of the phenotype column to analyze')
     parser.add_argument('--pheno-cols', dest='pheno_cols', default=None,
                         help='Comma-separated phenotype columns to analyze in one pass '
-                             '(uses only samples with non-missing values across all phenotypes/covariates)')
+                             '(common complete cases by default, see --per-trait-samples)')
+    parser.add_argument('--per-trait-samples', action='store_true',
+                        help='Group --pheno-cols by observed rows and share one genotype pass. '
+                             'Requires pooled-only, a numeric table and native BGEN or PGEN. '
+                             'Default: a common complete-case sample.')
+    parser.add_argument('--max-sample-groups', type=int,
+                        help='Maximum concurrent sample groups for --per-trait-samples '
+                             '(default: the larger of 8 and --threads).')
     parser.add_argument('--out', required=False,
                         help='Output prefix for the Stage 1 table and its covariance files')
     parser.add_argument('--output-format', choices=('gzip', 'pcodec'), default='gzip',
@@ -2811,10 +2910,20 @@ def _main(argv, geno_source, run_files):
         missing = [o for o, v in (("--pheno", args.pheno), ("--out", args.out)) if not v]
         if missing:
             parser.error("the following arguments are required: " + ", ".join(missing))
+    if args.max_sample_groups is not None and (not args.per_trait_samples or args.max_sample_groups < 1):
+        parser.error("--max-sample-groups requires --per-trait-samples and a positive limit")
+    if args.per_trait_samples:
+        if args.jobs or geno_source is not None:
+            parser.error("--per-trait-samples cannot be combined with --jobs")
+        return _run_trait_samples(args, parser)
     if args.jobs:
         if geno_source is not None:
             raise ValueError("--jobs cannot be nested")
         return run_jobs(sys.argv[1:] if argv is None else list(argv), args)
+    return _run_analysis(args, parser, geno_source, run_files)
+
+
+def _run_analysis(args, parser, geno_source, run_files, inputs=None):
     if args.output_format == 'pcodec':
         if args.cov_mode != COV_MODE_POOLED_ONLY:
             parser.error("--output-format pcodec requires --cov-mode pooled-only")
@@ -2906,11 +3015,14 @@ def _main(argv, geno_source, run_files):
 
     if use_multi:
         log_mem(f"Loading {len(pheno_cols)} phenotypes in one pass...")
-    sample_ids, sample_aliases, y_values_raw, X_full, covar_cols_used = load_analysis_inputs(
-        args.pheno, pheno_cols, args.covar, keep_file=args.keep, covar_cols=covar_cols,
-        fast=args.fast_inputs and not args.loco_preds,
-        numeric_reader=geno_source.read_table if geno_source is not None else None
-    )
+    if inputs is None:
+        inputs = load_analysis_inputs(
+            args.pheno, pheno_cols, args.covar, keep_file=args.keep, covar_cols=covar_cols,
+            fast=args.fast_inputs and not args.loco_preds,
+            numeric_reader=geno_source.read_table if geno_source is not None else None
+        )
+    sample_ids, sample_aliases, y_values_raw, X_full, covar_cols_used = inputs
+    del inputs
     y_values_full = {col: np.asarray(values, dtype=np.float64) for col, values in y_values_raw.items()}
     loco_predictions = None
     loco_files = {col: None for col in pheno_cols}
@@ -3017,7 +3129,10 @@ def _main(argv, geno_source, run_files):
         sample_index=geno_source.sample_index if geno_source is not None else None)
     N_matched = len(bgen_indices)
 
-    log_mem(f"Matched {N_matched}/{N} samples to {kind}")
+    if args.per_trait_samples:
+        log_mem(f"--per-trait-samples: matched {N_matched}/{N} samples to {kind} for {args.pheno_cols}")
+    else:
+        log_mem(f"Matched {N_matched}/{N} samples to {kind}")
     if geno_source is None and args.batch_size is None:
         from .pgen import default_width
         args.batch_size = default_width(N_matched)
@@ -3103,6 +3218,7 @@ def _main(argv, geno_source, run_files):
         Q = None
     if loco_predictions is None:
         X_full = None
+        y_values_full = None
 
     # Pooled cross-quantile covariance, Sigma_0 = Psi_r' Psi_r / n, accumulated
     # from the same residualised RIF the kernel is about to consume -- so it is

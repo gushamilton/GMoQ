@@ -568,14 +568,14 @@ def test_jobs_outputs_identical_to_separate_runs(data, monkeypatch, tmp_path, wh
         _assert_jobs_products_equal(tmp_path / f"j{j}", out_sep)
 
 
-def _assert_jobs_products_equal(job, separate):
+def _assert_jobs_products_equal(job, separate, table_suffix=".stage1.tsv.gz"):
     import json
 
     products = {p.name[len(job.name):]: p for p in job.parent.glob(f"{job.name}.*")}
     other_products = {p.name[len(separate.name):]: p
                       for p in separate.parent.glob(f"{separate.name}.*")}
     assert products.keys() == other_products.keys()
-    assert ".stage1.tsv.gz" in products
+    assert table_suffix in products
     assert ".sigma0.tsv.gz" in products
     for suffix, path in products.items():
         other = other_products[suffix]
@@ -920,3 +920,114 @@ def test_many_traits_respect_common_rows_per_job(data, tmp_path):
         _assert_jobs_products_equal(tmp_path / name, out)
         meta = json.loads((tmp_path / (name + ".sigma0.meta.json")).read_text())
         assert meta["n_samples"] == (N if col == "c" else N-12)
+
+
+@pytest.mark.parametrize("output_format", ["gzip", "pcodec"])
+def test_per_trait_samples_share_one_pass_and_keep_eligible_rows(data, tmp_path, monkeypatch,
+                                                               output_format):
+    import json
+
+    if output_format == "pcodec":
+        pytest.importorskip("pcodec")
+    table = tmp_path / "traits.txt"
+    cov = tmp_path / "cov.txt"
+    keep = tmp_path / "keep.txt"
+    with table.open("w") as f:
+        print("FID IID a b c", file=f)
+        for i in reversed(range(N)):
+            y = data["y"][i]
+            # After the keep list and covariate exclusions a and c have
+            # identical samples. b has the same N but different individuals.
+            print(f"S{i:04d}", "z", "NA" if i % 10 == 0 else y,
+                  "NA" if i % 10 == 1 else y**2,
+                  "NA" if i % 10 == 0 or i in (2, 3) else -y, file=f)
+    with cov.open("w") as f:
+        print("FID IID age", file=f)
+        for i in range(N):
+            print(f"S{i:04d}", "z", "NA" if i == 2 else i, file=f)
+    _write_keep(keep, [f"S{i:04d}" for i in range(N) if i != 3])
+    args = ["--bgen", str(data["bgen"]), "--snps", str(_snps_file(tmp_path)),
+            "--pheno", str(table), "--covar", str(cov), "--keep", str(keep),
+            "--taus", TAU_ARG, "--threads", "2", "--blocks", "20", "--seed", "1",
+            "--cov-mode", "pooled-only", "--batch-size", "4", "--output-format", output_format]
+    reads, batches, groups = [], [], []
+    read, decode, build = cli._read_numeric_table, cli._decode_batches_native, cli.compute_chr_pooled_plans
+
+    def trace_read(path, *a, **kw):
+        reads.append(path)
+        return read(path, *a, **kw)
+
+    def trace_decode(records, path, rows, *a, **kw):
+        batches.append(rows.copy())
+        yield from decode(records, path, rows, *a, **kw)
+
+    def trace_plans(cols, *a, **kw):
+        groups.append(tuple(cols))
+        return build(cols, *a, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "_read_numeric_table", trace_read)
+        patch.setattr(cli, "_decode_batches_native", trace_decode)
+        patch.setattr(cli, "compute_chr_pooled_plans", trace_plans)
+        cli.main(args + ["--pheno-cols", "a,b,c", "--per-trait-samples",
+                         "--out", str(tmp_path / "all")])
+    assert reads == [str(table), str(cov)]
+    assert sorted(groups) == [("a", "c"), ("b",)]
+    assert len(batches) == 1
+    np.testing.assert_array_equal(batches[0], np.delete(np.arange(N), [2, 3]))
+    for col in "abc":
+        solo = tmp_path / "separate" / ("all." + col)
+        cli.main(args + ["--pheno-col", col, "--out", str(solo)])
+        suffix = ".stage1.pco" if output_format == "pcodec" else ".stage1.tsv.gz"
+        _assert_jobs_products_equal(tmp_path / ("all." + col), solo, suffix)
+        meta = json.loads((tmp_path / f"all.{col}.sigma0.meta.json").read_text())
+        assert meta["n_samples"] == N - 62
+    # Ordinary --pheno-cols still has its usual complete-case interpretation.
+    cli.main(args + ["--pheno-cols", "a,b,c", "--out", str(tmp_path / "common")])
+    assert json.loads((tmp_path / "common.a.sigma0.meta.json").read_text())["n_samples"] == N - 122
+
+
+@pytest.mark.parametrize("extra", [
+    ["--pheno-cols", "a.b,a_b"], ["--pheno-cols", "a,a"],
+    ["--pheno-cols", "a,,c"], ["--pheno-cols", "FID,a"],
+    ["--pheno-cols", "a,b", "--jobs", "other.txt"],
+    ["--pheno-cols", "a,b", "--loco-preds", "other.txt"],
+    ["--pheno-cols", "a,b", "--cov-mode", "full"],
+    ["--pheno-col", "a"],
+])
+def test_per_trait_rejects_ambiguous_requests(tmp_path, extra):
+    with pytest.raises(SystemExit):
+        cli.main(["--pfile", "unused", "--pheno", "unused", "--out", str(tmp_path / "trial"),
+                  "--cov-mode", "pooled-only", "--per-trait-samples", *extra])
+    assert not list(tmp_path.iterdir())
+
+
+def test_trait_sample_budget_is_checked_after_shared_exclusions(data, tmp_path):
+    panel = tmp_path / "panel"
+    cols = [f"p{i}" for i in range(9)]
+    with panel.open("w") as f:
+        print("FID IID", *cols, file=f)
+        for i, y in enumerate(data["y"]):
+            print(f"S{i:04d}", "z", *("NA" if i == j else y for j in range(9)), file=f)
+    args = ["--bgen", str(data["bgen"]), "--snps", str(_snps_file(tmp_path)),
+            "--pheno", str(panel), "--pheno-cols", ",".join(cols), "--per-trait-samples",
+            "--out", str(tmp_path / "out"), "--blocks", "60", "--cov-mode", "pooled-only"]
+    with pytest.raises(ValueError, match="9 distinct samples"):
+        cli.main(args)
+    assert not list(tmp_path.glob("out.*"))
+    keep = _write_keep(tmp_path / "keep", [f"S{i:04d}" for i in range(9, N)])
+    cli.main(args + ["--keep", keep, "--max-sample-groups", "1"])
+    assert len(list(tmp_path.glob("out.*.stage1.tsv.gz"))) == 9
+
+
+@pytest.mark.parametrize("bad,reason", [
+    ("1 x 2 NA", "No eligible"),
+    ("1 x 2 3\n1 y 4 5", "unique phenotype"),
+    ("1 x 2 inf", "Infinite phenotype"),
+])
+def test_per_trait_numeric_guards(bad, reason, tmp_path):
+    panel = tmp_path / "panel"
+    panel.write_text("FID IID a b\n" + bad + "\n")
+    with pytest.raises(ValueError, match=reason):
+        cli.main(["--pfile", "unused", "--pheno", str(panel), "--pheno-cols", "a,b",
+                  "--cov-mode", "pooled-only", "--per-trait-samples", "--out", str(tmp_path / "bad")])
