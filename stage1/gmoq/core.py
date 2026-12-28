@@ -582,7 +582,8 @@ def make_pooled_bin_plan(Y: np.ndarray, taus: np.ndarray, Q: np.ndarray,
 def compute_pooled_binned(G: np.ndarray, plan,
                           min_mac: float = 5.0, min_var: float = 1e-8,
                           n_threads: int = 1,
-                          rowmap: Optional[np.ndarray] = None, *, blood: bool = False):
+                          rowmap: Optional[np.ndarray] = None, *, blood: bool = False,
+                          pgen_raw: bool = False):
     """O(N) bin-prefix pooled Stage 1 kernel using a prebuilt :func:`make_pooled_bin_plan`.
 
     ``rowmap`` (optional) gives, for each of the plan's samples, its row in ``G``,
@@ -596,6 +597,9 @@ def compute_pooled_binned(G: np.ndarray, plan,
         )
     G_f = np.asfortranarray(G, dtype=np.float64)
     rm = None if rowmap is None else np.ascontiguousarray(rowmap, dtype=np.int64)
+    if pgen_raw:
+        # Internal path. Input must be an unmodified pgenlib dosage buffer.
+        return cpp_ext.stage1_pooled_bin_pgen(G_f, plan, min_mac, min_var, int(n_threads), rm, blood)
     if blood:
         if not getattr(cpp_ext, "HAVE_BLOOD", False):
             raise RuntimeError("Rebuild Stage 1 with GMOQ_BUILD_BLOOD=1.")

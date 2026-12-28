@@ -3,7 +3,7 @@ namespace gmoq
 // One pass over one variant. The caller supplies T+1 slots, including
 // the bin above the last quantile. Keep the addition order of the C++
 // reference. Non-finite dosages contribute zero after mean imputation.
-priv fn accumulate(g: [f64], bins: [u16], rows: [i64],
+priv fn accumulate(pgen: bool, g: [f64], bins: [u16], rows: [i64],
                    mut sums: [f64], mut missing: [u32], mut stats: [f64]) -> i32 {
     if stats.len() != 4 || missing.len() != sums.len() { return -1 }
     let n = bins.len()
@@ -17,11 +17,22 @@ priv fn accumulate(g: [f64], bins: [u16], rows: [i64],
     let count: u64 = 0
     let sum: f64 = 0.0
     let squares: f64 = 0.0
-    for i in 0..n {
+    // Choose the shift once. This preserves the C++ addition order and
+    // removes the count dependency from the common finite-dosage loop.
+    let first: u64 = 0
+    while first < n {
+        let v = g[if mapped { rows[first].to_u64() } else { first }]
+        if (if pgen { v >= 0.0 } else { std.f64.is_finite(v) }) {
+            shift = v
+            break
+        }
+        missing[bins[first].to_u64()] += 1
+        first += 1
+    }
+    for i in first..n {
         let v = g[if mapped { rows[i].to_u64() } else { i }]
         let b = bins[i].to_u64()
-        if std.f64.is_finite(v) {
-            if count == 0 { shift = v }
+        if (if pgen { v >= 0.0 } else { std.f64.is_finite(v) }) {
             let d = v - shift
             sum += d
             squares += d * d
@@ -43,7 +54,28 @@ priv fn accumulate(g: [f64], bins: [u16], rows: [i64],
 @export("gmoq_scan")
 pub fn scan(g: [f64], bins: [u16], rows: [i64],
             mut sums: [f64], mut missing: [u32], mut stats: [f64]) -> i32 {
-    accumulate(g, bins, rows, mut sums, mut missing, mut stats)
+    accumulate(false, g, bins, rows, mut sums, mut missing, mut stats)
+}
+
+// pgenlib returns -9 for missing values and [0, 2] otherwise.
+// Use that contract only on buffers passed directly from the decoder.
+@export("gmoq_scan_pgen")
+pub fn scan_pgen(g: [f64], bins: [u16], rows: [i64],
+                 mut sums: [f64], mut missing: [u32], mut stats: [f64]) -> i32 {
+    accumulate(true, g, bins, rows, mut sums, mut missing, mut stats)
+}
+
+test "PGEN missing sentinel and first observed dosage" {
+    let sums: [f64; 2] = [0.0, 0.0]
+    let miss: [u32; 2] = [0, 0]
+    let stats: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let g: [f64; 4] = [-9.0, 0.5, -9.0, 2.0]
+    let bins: [u16; 4] = [0, 1, 1, 0]
+    let rows: [i64] = []
+    assert accumulate(true, g, bins, rows, mut sums, mut miss, mut stats) == 1
+    assert stats[0] == 0.5 && stats[1] == 2.0 && stats[2] == 1.5
+    assert miss[0] == 1 && miss[1] == 1
+    assert sums[0] == 1.5 && sums[1] == 0.0
 }
 
 test "missing values, repeated bins and shifted dosage" {
@@ -53,7 +85,7 @@ test "missing values, repeated bins and shifted dosage" {
     let g: [f64; 5] = [std.f64.NAN, 1.0, 0.0, 1.5, std.f64.INFINITY]
     let bins: [u16; 5] = [0, 2, 1, 1, 2]
     let rows: [i64] = []
-    assert accumulate(g, bins, rows, mut sums, mut miss, mut stats) == 1
+    assert accumulate(false, g, bins, rows, mut sums, mut miss, mut stats) == 1
     assert sums[0] == 0.0 && sums[1] == -0.5 && sums[2] == 0.0
     assert miss[0] == 1 && miss[1] == 0 && miss[2] == 1
     assert stats[0] == 1.0 && stats[1] == 3.0
@@ -67,7 +99,7 @@ test "plan sample order determines the shift" {
     let g: [f64; 3] = [1.0, 0.0, 2.0]
     let bins: [u16; 2] = [1, 0]
     let rows: [i64; 2] = [2, 0]
-    assert accumulate(g, bins, rows, mut sums, mut miss, mut stats) == 1
+    assert accumulate(false, g, bins, rows, mut sums, mut miss, mut stats) == 1
     assert stats[0] == 2.0 && stats[1] == 2.0
     assert sums[0] == -1.0 && sums[1] == 0.0
 }

@@ -186,3 +186,7 @@ nor the estimator. String FIDs retain leading zeroes. Keep lists, complete
 case selection and warnings about numeric -9 values still apply. LOCO and
 tables the numeric reader cannot parse use the general reader. Compare
 matched counts and outputs on a subset before adopting a new input path.
+
+The pooled bin kernel reads the pgenlib missing code directly for both C++
+and Blood. Other kernels and mixed jobs receive a NaN-converted buffer.
+No precision reduction or hard-call threshold is applied by this reader.

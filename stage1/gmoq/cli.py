@@ -2007,7 +2007,7 @@ def sample_match_verdict(match_frac, min_sample_match):
 def _process_batch(G_view, RIF_resid_list, Q, block_ids, batch_info, args, use_multi,
                    f_tsv_list, f_cov_list, f_cov_ids_list, f_cov_scale_list,
                    all_betas_list, n_cov_elements, T, sigma0_sd_list=None,
-                   kernel_state=None, pooled_plan_list=None, rowmap=None):
+                   kernel_state=None, pooled_plan_list=None, rowmap=None, pgen_raw=False):
     """Run the kernel over one batch and write it out. Returns (compute_s, write_s).
 
     With --jobs, rowmap gives each analysis sample's row in the shared batch.
@@ -2027,7 +2027,7 @@ def _process_batch(G_view, RIF_resid_list, Q, block_ids, batch_info, args, use_m
         if pooled_plan_list is not None:
             pooled_list = [
                 compute_pooled_binned(G_view, plan, n_threads=args.threads, rowmap=rowmap,
-                                      blood=args.blood)
+                                      blood=args.blood, pgen_raw=pgen_raw)
                 for plan in pooled_plan_list
             ]
         else:
@@ -3101,6 +3101,8 @@ def _main(argv, geno_source, run_files):
         elif args.pfile or use_native_bgen:
             # Whole batches decode directly into the pipeline buffer.
             rowmap = None
+            pgen_raw = bool(args.pfile and use_pooled_bin
+                            and hasattr(_core.cpp_ext, "stage1_pooled_bin_pgen"))
             if args.pfile:
                 rows = bgen_indices
                 if np.any(rows[1:] < rows[:-1]):
@@ -3108,7 +3110,7 @@ def _main(argv, geno_source, run_files):
                     rowmap = np.searchsorted(rows, bgen_indices)
                 native_batches = source_pgen.batches(
                     rows, skip_counter, args.batch_size, lambda: pipeline.batch_buffer,
-                    normalize_chr_label)
+                    normalize_chr_label, raw_dosages=pgen_raw)
             else:
                 native_batches = _decode_batches_native(
                     native_records, args.bgen, bgen_indices, skip_counter,
@@ -3123,7 +3125,8 @@ def _main(argv, geno_source, run_files):
                     pipeline.batch_buffer[:, :k], RIF_resid_list, Q, block_ids, batch_info,
                     args, use_multi, f_tsv_list, f_cov_list, f_cov_ids_list,
                     f_cov_scale_list, all_betas_list, n_cov_elements, T,
-                    sigma0_sd_list, kernel_state, pooled_plan_list, rowmap=rowmap
+                    sigma0_sd_list, kernel_state, pooled_plan_list, rowmap=rowmap,
+                    pgen_raw=pgen_raw
                 )
                 total_compute += compute_s
                 total_write += write_s

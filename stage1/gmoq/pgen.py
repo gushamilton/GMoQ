@@ -100,7 +100,7 @@ class PgenSource:
         if indices:
             yield indices, info, active
 
-    def batches(self, rows, skipped, width, get_buffer, normalize_chr):
+    def batches(self, rows, skipped, width, get_buffer, normalize_chr, *, raw_dosages=False):
         # pgenlib accepts strictly increasing sample subsets. Callers supply
         # those indices in file order and keep their own phenotype-order map.
         subset = None if len(rows) == len(self.samples) else np.ascontiguousarray(rows, dtype=np.uint32)
@@ -119,11 +119,14 @@ class PgenSource:
                     reader.read_dosages_range(indices[0], indices[-1]+1, out, allele_idx=0)
                 else:
                     reader.read_dosages_list(np.asarray(indices, dtype=np.uint32), out, allele_idx=0)
-                # Bound boolean temporaries independently of the batch size.
-                flat = out.reshape(-1)
-                for start in range(0, flat.size, 1 << 18):
-                    part = flat[start:start+(1 << 18)]
-                    part[part == -9.0] = np.nan
+                # Only the dedicated pooled kernel accepts pgenlib's -9 sentinel.
+                # All other paths, including mixed jobs, still expect NaN.
+                if not raw_dosages:
+                    # Bound boolean temporaries independently of the batch size.
+                    flat = out.reshape(-1)
+                    for start in range(0, flat.size, 1 << 18):
+                        part = flat[start:start+(1 << 18)]
+                        part[part == -9.0] = np.nan
                 yield info, chrom, len(indices)
             if not found:
                 raise ValueError("No eligible biallelic variants in PGEN selection")

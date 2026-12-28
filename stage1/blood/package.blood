@@ -1,5 +1,5 @@
 Package {
     name: "gmoq"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["gmoq_scan"] }
+    ffi: Ffi { symbols: ["gmoq_scan", "gmoq_scan_pgen"] }
 }

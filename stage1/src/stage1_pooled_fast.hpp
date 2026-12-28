@@ -366,6 +366,14 @@ struct PooledBinPlan {
     }
 };
 
+// A buffer coming straight from pgenlib contains only [0, 2] and -9.
+// Specialise at compile time. General arrays keep their original semantics.
+template <bool Pgen>
+inline bool observed(double value) {
+    return Pgen ? value >= 0.0 : std::isfinite(value);
+}
+
+template <bool Pgen>
 inline py::tuple pooled_bin_fast(
     py::array_t<double, py::array::f_style | py::array::forcecast> G_arr,
     const PooledBinPlan& plan,
@@ -464,7 +472,8 @@ inline py::tuple pooled_bin_fast(
             if (blood) {
                 if (!entered) continue;
                 double stats[4];
-                const auto code = gmoq_scan(col, N_src, bin_ptr, N, rowmap, rowmap ? N : 0,
+                const auto scan = Pgen ? gmoq_scan_pgen : gmoq_scan;
+                const auto code = scan(col, N_src, bin_ptr, N, rowmap, rowmap ? N : 0,
                                             bsum.data(), T + 1, bmiss.data(), T + 1, stats, 4);
                 const auto trap = gmoq_blood_last_trap_code();
                 if (code != 1 || trap != 0) {
@@ -481,9 +490,9 @@ inline py::tuple pooled_bin_fast(
                 // Find first finite value for shift-stable one-pass variance.
                 size_t first = 0;
                 if (rowmap == nullptr) {
-                    while (first < N && !std::isfinite(col[first])) first++;
+                    while (first < N && !observed<Pgen>(col[first])) first++;
                 } else {
-                    while (first < N && !std::isfinite(col[rowmap[first]])) first++;
+                    while (first < N && !observed<Pgen>(col[rowmap[first]])) first++;
                 }
                 if (N - first < 100) continue;
                 g0 = col[rowmap == nullptr ? first : static_cast<size_t>(rowmap[first])];
@@ -494,7 +503,7 @@ inline py::tuple pooled_bin_fast(
 
                 const auto accumulate = [&](size_t i, double v) {
                     const size_t b = static_cast<size_t>(bin_ptr[i]);
-                    if (std::isfinite(v)) {
+                    if (observed<Pgen>(v)) {
                         const double dv = v - g0;
                         d_sum += dv;
                         d_sum2 += dv * dv;
@@ -596,13 +605,13 @@ inline py::tuple pooled_bin_fast(
                             const double* __restrict__ col = G_ptr + cols_p[p] * N_src + i0;
                             for (size_t r = 0; r < rlen; r++) {
                                 const double v = col[r];
-                                dst[r * PBLK] = std::isfinite(v) ? (v - gm) : 0.0;
+                                dst[r * PBLK] = observed<Pgen>(v) ? (v - gm) : 0.0;
                             }
                         } else {
                             const double* __restrict__ col = G_ptr + cols_p[p] * N_src;
                             for (size_t r = 0; r < rlen; r++) {
                                 const double v = col[rowmap[i0 + r]];
-                                dst[r * PBLK] = std::isfinite(v) ? (v - gm) : 0.0;
+                                dst[r * PBLK] = observed<Pgen>(v) ? (v - gm) : 0.0;
                             }
                         }
                     }

@@ -95,3 +95,28 @@ def test_pgen_errors(pfile):
     with pytest.raises(ValueError, match="autosomes"):
         run(pfile, "haploid")
     assert default_width(753861)*753861*8 <= 256 << 20
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+@pytest.mark.parametrize("rank", [1, 6])
+def test_raw_dosages_match_nan_kernel(mapped, rank):
+    rng = np.random.default_rng(22)
+    n = 437
+    raw = rng.integers(0, 32769, (n, 19)) / 16384.
+    raw[rng.random(raw.shape) < .02] = -9.
+    raw[:, 0] = -9.
+    raw[:345, 1] = -9.
+    raw[:3, 2] = -9.
+    raw[:, 4] = 0.
+    rows = rng.permutation(n)[:320] if mapped else None
+    count = len(rows) if mapped else n
+    x = rng.normal(size=(count, rank))
+    x[:, 0] = 1
+    q = np.linalg.qr(x)[0]
+    plan = core.make_pooled_bin_plan(rng.normal(size=count), np.linspace(.05, .95, 19), q)
+    expected = core.compute_pooled_binned(np.where(raw == -9., np.nan, raw), plan, rowmap=rows)
+    for blood in ([False, True] if getattr(core.cpp_ext, "HAVE_BLOOD", False) else [False]):
+        result = core.compute_pooled_binned(raw, plan, rowmap=rows, n_threads=2,
+                                            blood=blood, pgen_raw=True)
+        for a, b in zip(expected, result):
+            np.testing.assert_array_equal(a, b)
