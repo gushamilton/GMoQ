@@ -679,6 +679,14 @@ def _warn_dropped_and_suspect(dropped: Counter, suspect: Counter) -> None:
                        "as a number; if it means missing, recode it to NA.")
 
 
+class _NumericTable(NamedTuple):
+    ids: np.ndarray
+    values: np.ndarray
+    names: tuple
+    missing: np.ndarray
+    unique_covariate_ids: bool
+
+
 def _read_numeric_table(path, names, *, covariates=False):
     """Read just the selected fields. The FID stays a string, including zeroes."""
     with open(path) as f:
@@ -708,7 +716,13 @@ def _read_numeric_table(path, names, *, covariates=False):
             rows = np.loadtxt(f, **opts, converters={j: _input_float for j in numeric})
         if not len(rows):
             raise ValueError("empty input table")
-    return rows["fid"], rows["values"], names
+    # These checks are independent of each job's keep list. Run them once
+    # for the shared selection, but count and report exclusions per job.
+    ids, values = rows["fid"], rows["values"]
+    missing = np.isnan(values).any(axis=1)
+    ids.flags.writeable = values.flags.writeable = missing.flags.writeable = False
+    return _NumericTable(ids, values, tuple(names), missing,
+                         covariates and len(set(ids)) == len(ids))
 
 
 def _input_float(s):
@@ -717,39 +731,54 @@ def _input_float(s):
 
 def _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_cols, read_table):
     """CLI fast path without LOCO. Retain phenotype order and drop reason priority."""
-    ids, y, names = read_table(pheno_file, pheno_cols)
-    keep = np.ones(len(ids), dtype=bool)
+    pheno = read_table(pheno_file, pheno_cols)
+    ids, y, names = pheno.ids, pheno.values, pheno.names
     if keep_file:
         wanted = read_keep_ids(keep_file)
-        keep = np.fromiter((s in wanted for s in ids), dtype=bool, count=len(ids))
+        keep = np.fromiter(map(wanted.__contains__, ids), dtype=bool, count=len(ids))
+        del wanted
+    else:
+        keep = np.ones(len(ids), dtype=bool)
     dropped, suspect = Counter(), Counter()
-    missing = np.isnan(y).any(axis=1)
+    missing = pheno.missing
     dropped["with a missing (NA) phenotype"] = int(np.count_nonzero(keep & missing))
     keep &= ~missing
     if covar_file:
-        fids, x, covar_cols = read_table(covar_file, covar_cols, covariates=True)
+        cov = read_table(covar_file, covar_cols, covariates=True)
+        fids, x, covar_cols = cov.ids, cov.values, cov.names
         # A repeated covariate FID has last-row semantics in the original loader.
         # Preserve them even if the two input orders differ.
-        if not np.array_equal(fids, ids) or len(set(fids)) != len(fids):
+        missing = cov.missing
+        ix = None
+        if not cov.unique_covariate_ids or not np.array_equal(fids, ids):
             lookup = {s: i for i, s in enumerate(fids)}
             ix = np.fromiter((lookup.get(s, -1) for s in ids), dtype=np.int64, count=len(ids))
+            del lookup
             dropped["with no row in the covariate file (matched on FID)"] = int(
                 np.count_nonzero(keep & (ix < 0)))
             keep &= ix >= 0
-            x = x[ix]
-        missing = np.isnan(x).any(axis=1)
+            missing = missing[ix]
         dropped["with a missing (NA) covariate"] = int(np.count_nonzero(keep & missing))
         keep &= ~missing
     else:
         if covar_cols is not None:
             raise ValueError("covariate file needed")
         covar_cols = []
-    ids = ids[keep].tolist()
-    X = np.ones((len(ids), 1 + len(covar_cols)), dtype=np.float64)
+    # Avoid temporary full-table gathers for complete inputs. The returned
+    # arrays must own their data independently of the shared source columns.
+    complete = keep.all()
+    ids = (ids if complete else ids[keep]).tolist()
+    X = np.empty((len(ids), 1 + len(covar_cols)), dtype=np.float64)
+    X[:, 0] = 1.
     if covar_file:
-        X[:, 1:] = x[keep]
-    values = {name: y[keep, j] for j, name in enumerate(names)}
-    for columns, matrix in ((names, y[keep]), (covar_cols, X[:, 1:])):
+        # Gather only the retained rows even when the covariates are shuffled.
+        if ix is not None:
+            X[:, 1:] = x[ix if complete else ix[keep]]
+        else:
+            X[:, 1:] = x if complete else x[keep]
+    selected_y = y.copy(order="F") if complete else np.asfortranarray(y[keep])
+    values = {name: selected_y[:, j] for j, name in enumerate(names)}
+    for columns, matrix in ((names, selected_y), (covar_cols, X[:, 1:])):
         for code in SUSPECT_MISSING_CODES:
             for col, count in zip(columns, np.count_nonzero(matrix == code, axis=0)):
                 if count:
@@ -2285,8 +2314,11 @@ def compute_chr_pooled_plans(pheno_cols: list[str], y_values_full: dict[str, np.
                              n_threads: int = 1):
     """Build O(N) bin-prefix PooledBinPlans for a chromosome without allocating RIF."""
     if loco_predictions is None:
-        y_values_chr = {col: y_values_full[col][valid_mask] for col in pheno_cols}
-        X_chr = X_full[valid_mask]
+        if valid_mask.all():
+            y_values_chr, X_chr = y_values_full, X_full
+        else:
+            y_values_chr = {col: y_values_full[col][valid_mask] for col in pheno_cols}
+            X_chr = X_full[valid_mask]
     elif loco_mode == LOCO_MODE_COVARIATE:
         chrom_key = normalize_chr_label(chrom)
         y_values_chr = {col: y_values_full[col][valid_mask] for col in pheno_cols}
@@ -2439,9 +2471,7 @@ def run_jobs(argv: list, args) -> None:
         # One owner per selection. Do not hold the lock during unrelated I/O.
         if pending is request:
             try:
-                ids, values, columns = _read_numeric_table(path, names, covariates=covariates)
-                ids.flags.writeable = values.flags.writeable = False
-                request.set_result((ids, values, tuple(columns)))
+                request.set_result(_read_numeric_table(path, names, covariates=covariates))
             except (ValueError, TypeError, IndexError):
                 # Avoid retaining parse tracebacks or sharing them across jobs.
                 request.set_result(None)
@@ -2792,6 +2822,8 @@ def _main(argv, geno_source, run_files):
         open_table = functools.partial(gzip.open, mode='wt', compresslevel=OUTPUT_GZIP_LEVEL)
         table_suffix, other_suffix = ".stage1.tsv.gz", ".stage1.pco"
     if args.gmoq_store:
+        if args.cov_mode != COV_MODE_POOLED_ONLY:
+            parser.error("--gmoq-store requires --cov-mode pooled-only for z_tau columns")
         from .store import _require_pcodec
         try:
             _require_pcodec()
@@ -3021,6 +3053,10 @@ def _main(argv, geno_source, run_files):
             "--min-sample-match 0 to proceed deliberately."
         )
 
+    del sample_ids, sample_aliases, y_values_raw
+    basis_rank = X_full.shape[1] + int(loco_predictions is not None
+                                       and args.loco_mode == LOCO_MODE_COVARIATE)
+
     # Build the covariate basis and the RIF on the MATCHED rows, not on the keep
     # sample. Both depend on which rows are in the analysis, and neither survives
     # being row-subset afterwards:
@@ -3053,6 +3089,13 @@ def _main(argv, geno_source, run_files):
             pheno_cols, y_values_full, X_full, taus, None, None, valid_mask,
             density_method=args.density_method
         )
+
+    # The binned plans own their padded basis. Drop the original QR matrix
+    # before allocating dosage buffers, including between LOCO chromosomes.
+    if use_pooled_bin:
+        Q = None
+    if loco_predictions is None:
+        X_full = None
 
     # Pooled cross-quantile covariance, Sigma_0 = Psi_r' Psi_r / n, accumulated
     # from the same residualised RIF the kernel is about to consume -- so it is
@@ -3159,6 +3202,7 @@ def _main(argv, geno_source, run_files):
                 loco_scales, density_method=args.density_method,
                 loco_mode=args.loco_mode, n_threads=args.threads
             )
+            Q = None
             RIF_resid_list = None
         else:
             RIF_resid_list, Q, q_tau_list = compute_chr_rif_residuals(
@@ -3380,9 +3424,7 @@ def _main(argv, geno_source, run_files):
                        if (loco_predictions is not None
                            and args.loco_mode == LOCO_MODE_COVARIATE)
                        else None),
-            covariate_basis_rank=int(X_full.shape[1] + (
-                1 if (loco_predictions is not None
-                      and args.loco_mode == LOCO_MODE_COVARIATE) else 0)),
+            covariate_basis_rank=basis_rank,
             density_method=args.density_method,
         ))
     for p_idx, prefix in enumerate(out_prefixes):
@@ -3417,11 +3459,14 @@ def _main(argv, geno_source, run_files):
         for p_idx, col in enumerate(pheno_cols):
             if not sigma0_by_chr[p_idx]:
                 continue
+            if len(sigma0_by_chr[p_idx]) != 1:
+                raise ValueError("--gmoq-store has one covariance per trait. "
+                                 "Run LOCO scans one chromosome at a time.")
             s0_raw = next(iter(sigma0_by_chr[p_idx].values()))
             sd0 = np.sqrt(np.maximum(np.diag(s0_raw), 1e-15))
             s0_corr = s0_raw / np.outer(sd0, sd0)
-            y_arr = np.asarray(y_values[col], dtype=np.float64)
-            c_grid = np.quantile(y_arr, taus)
+            # Use this job's fitted type-8 grid after all sample exclusions.
+            c_grid = q_tau_list[p_idx]
             p_exceed = 1.0 - np.asarray(taus, dtype=np.float64)
             final_prefix = os.path.join(out_dir, os.path.basename(out_prefixes[p_idx]))
             store_dir = Path(f"{final_prefix}.gmoq")
@@ -3429,7 +3474,7 @@ def _main(argv, geno_source, run_files):
                 final_tables[p_idx],
                 store_dir,
                 trait_id=col,
-                n_total=int(len(y_arr)),
+                n_total=N_matched,
                 c_grid=c_grid,
                 p_exceed=p_exceed,
                 s0_cdf=s0_corr,

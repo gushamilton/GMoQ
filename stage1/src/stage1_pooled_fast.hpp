@@ -368,6 +368,42 @@ inline bool observed(double value) {
     return Pgen ? value >= 0.0 : std::isfinite(value);
 }
 
+#ifdef GMOQ_POOLED_HAVE_AVX2
+// Four independent variants per vector. Each lane sees every sample in the
+// original order, including its own first observed dosage as variance shift.
+// Keep the multiply and add separate, as in the default scalar build.
+template <bool Pgen, bool Mapped>
+__attribute__((target("avx2")))
+static void bin_four(const double* col, size_t stride, const int64_t* rowmap,
+                     const uint16_t* bins, size_t n, const double* shift,
+                     double* sums, uint32_t* missing, double* ds, double* ds2) {
+    const double* c1 = col + stride;
+    const double* c2 = c1 + stride;
+    const double* c3 = c2 + stride;
+    const __m256d g0 = _mm256_loadu_pd(shift);
+    __m256d sum = _mm256_setzero_pd(), sum2 = _mm256_setzero_pd();
+    for (size_t k = 0; k < n; ++k) {
+        const size_t i = Mapped ? static_cast<size_t>(rowmap[k]) : k;
+        const __m256d x = _mm256_set_pd(c3[i], c2[i], c1[i], col[i]);
+        const __m256d mask = Pgen
+            ? _mm256_cmp_pd(x, _mm256_setzero_pd(), _CMP_GE_OQ)
+            : _mm256_cmp_pd(_mm256_andnot_pd(_mm256_set1_pd(-0.0), x),
+                            _mm256_set1_pd(std::numeric_limits<double>::infinity()), _CMP_LT_OQ);
+        const __m256d v = _mm256_and_pd(mask, _mm256_sub_pd(x, g0));
+        const size_t b = 4 * static_cast<size_t>(bins[k]);
+        sum = _mm256_add_pd(sum, v);
+        sum2 = _mm256_add_pd(sum2, _mm256_mul_pd(v, v));
+        _mm256_storeu_pd(sums + b, _mm256_add_pd(_mm256_loadu_pd(sums + b), v));
+        const int valid = _mm256_movemask_pd(mask);
+        if (valid != 15) {
+            for (size_t p = 0; p < 4; ++p) missing[b + p] += 1 - ((valid >> p) & 1);
+        }
+    }
+    _mm256_storeu_pd(ds, sum);
+    _mm256_storeu_pd(ds2, sum2);
+}
+#endif
+
 template <bool Pgen>
 inline py::tuple pooled_bin_fast(
     py::array_t<double, py::array::f_style | py::array::forcecast> G_arr,
@@ -438,6 +474,56 @@ inline py::tuple pooled_bin_fast(
     // gc_dot_I_all stored in sorted-tau order only when Pass 2 is needed.
     std::vector<double> gc_dot_I_all(need_q ? (M * T) : 0, 0.0);
 
+    // For permuted samples, interleaving scattered columns hurts locality.
+    const bool ordered_subset = rowmap && std::is_sorted(rowmap, rowmap + N);
+
+    const auto finish = [&](size_t jj, double g0, size_t n_valid, double d_sum, double d_sum2,
+                            const double* bsum, const uint32_t* bmiss) {
+        if (n_valid < 100) return;
+
+        const double n_v = static_cast<double>(n_valid);
+        const double d_mean = d_sum / n_v;
+        const double g_mean = g0 + d_mean;
+        const double g_sum = g0 * n_v + d_sum;   // exact for hard calls (MAC filter)
+        const double mac = std::min(g_sum, 2.0 * n_v - g_sum);
+        if (mac < min_mac) return;
+
+        const double gc2 = std::max(0.0, d_sum2 - n_v * d_mean * d_mean);
+
+        if (!need_q) {
+            // K == 1 with intercept: Q^T g_c == 0 identically; done in one pass!
+            if (!(gc2 >= min_var)) return;
+            const double invD = 1.0 / gc2;
+            double prefix = 0.0;
+            for (size_t st = 0; st < T; st++) {
+                const double cnt_valid = bin_cnt[st] - static_cast<double>(bmiss[st]);
+                prefix += bsum[st] - cnt_valid * d_mean;
+                betas_ptr[jj + M * tau_ord[st]] = (-prefix * inv_f[st]) * invD;
+            }
+            d_ptr[jj] = gc2;
+        } else {
+            keep[jj] = 1;
+            gmean_all[jj] = g_mean;
+            gc2_all[jj] = gc2;
+            double* __restrict__ out_I = &gc_dot_I_all[jj * T];
+            double prefix = 0.0;
+            for (size_t st = 0; st < T; st++) {
+                const double cnt_valid = bin_cnt[st] - static_cast<double>(bmiss[st]);
+                prefix += bsum[st] - cnt_valid * d_mean;
+                out_I[st] = prefix;
+            }
+        }
+    };
+
+    // Leave small batches, permuted rows and the tail on the scalar path.
+    size_t packed = 0;
+#ifdef GMOQ_POOLED_HAVE_AVX2
+    if (avx2 && (rowmap == nullptr || ordered_subset) &&
+        M / 4 >= static_cast<size_t>(std::max(1, n_threads))) {
+        packed = (M / 4) * 4;
+    }
+#endif
+
     // Pass 1: single sequential scan per SNP for MAC filter, mean, shifted ||g_c||^2,
     // and O(N) bin-prefix sums g_c^T I[:, st] for all T quantiles at once.
     #pragma omp parallel
@@ -445,8 +531,48 @@ inline py::tuple pooled_bin_fast(
         std::vector<double> bsum(T + 1);
         std::vector<uint32_t> bmiss(T + 1);
 
+#ifdef GMOQ_POOLED_HAVE_AVX2
+        if (packed) {
+            std::vector<double> sums(4 * (T + 1));
+            std::vector<uint32_t> missing(4 * (T + 1));
+            #pragma omp for schedule(static)
+            for (int64_t j = 0; j < static_cast<int64_t>(packed); j += 4) {
+                const double* first_col = G_ptr + static_cast<size_t>(j) * N_src;
+                double shift[4] = {}, ds[4], ds2[4];
+                for (size_t p = 0; p < 4; ++p) {
+                    const double* col = first_col + p * N_src;
+                    for (size_t k = 0; k < N; ++k) {
+                        const double x = col[rowmap ? static_cast<size_t>(rowmap[k]) : k];
+                        if (observed<Pgen>(x)) {
+                            shift[p] = x;
+                            break;
+                        }
+                    }
+                }
+                std::fill(sums.begin(), sums.end(), 0.0);
+                std::fill(missing.begin(), missing.end(), 0u);
+                if (rowmap) {
+                    bin_four<Pgen, true>(first_col, N_src, rowmap, bin_ptr, N, shift,
+                                         sums.data(), missing.data(), ds, ds2);
+                } else {
+                    bin_four<Pgen, false>(first_col, N_src, nullptr, bin_ptr, N, shift,
+                                          sums.data(), missing.data(), ds, ds2);
+                }
+                for (size_t p = 0; p < 4; ++p) {
+                    size_t n_valid = N;
+                    for (size_t b = 0; b <= T; ++b) {
+                        bsum[b] = sums[4 * b + p];
+                        bmiss[b] = missing[4 * b + p];
+                        n_valid -= bmiss[b];
+                    }
+                    finish(static_cast<size_t>(j) + p, shift[p], n_valid, ds[p], ds2[p],
+                           bsum.data(), bmiss.data());
+                }
+            }
+        }
+#endif
         #pragma omp for schedule(static)
-        for (int64_t j = 0; j < static_cast<int64_t>(M); j++) {
+        for (int64_t j = static_cast<int64_t>(packed); j < static_cast<int64_t>(M); j++) {
             const size_t jj = static_cast<size_t>(j);
             const double* __restrict__ col = G_ptr + jj * N_src;
 
@@ -484,40 +610,7 @@ inline py::tuple pooled_bin_fast(
             } else {
                 for (size_t i = first; i < N; i++) accumulate(i, col[rowmap[i]]);
             }
-            if (n_valid < 100) continue;
-
-            const double n_v = static_cast<double>(n_valid);
-            const double d_mean = d_sum / n_v;
-            const double g_mean = g0 + d_mean;
-            const double g_sum = g0 * n_v + d_sum;   // exact for hard calls (MAC filter)
-            const double mac = std::min(g_sum, 2.0 * n_v - g_sum);
-            if (mac < min_mac) continue;
-
-            const double gc2 = std::max(0.0, d_sum2 - n_v * d_mean * d_mean);
-
-            if (!need_q) {
-                // K == 1 with intercept: Q^T g_c == 0 identically; done in one pass!
-                if (!(gc2 >= min_var)) continue;
-                const double invD = 1.0 / gc2;
-                double prefix = 0.0;
-                for (size_t st = 0; st < T; st++) {
-                    const double cnt_valid = bin_cnt[st] - static_cast<double>(bmiss[st]);
-                    prefix += bsum[st] - cnt_valid * d_mean;
-                    betas_ptr[jj + M * tau_ord[st]] = (-prefix * inv_f[st]) * invD;
-                }
-                d_ptr[jj] = gc2;
-            } else {
-                keep[jj] = 1;
-                gmean_all[jj] = g_mean;
-                gc2_all[jj] = gc2;
-                double* __restrict__ out_I = &gc_dot_I_all[jj * T];
-                double prefix = 0.0;
-                for (size_t st = 0; st < T; st++) {
-                    const double cnt_valid = bin_cnt[st] - static_cast<double>(bmiss[st]);
-                    prefix += bsum[st] - cnt_valid * d_mean;
-                    out_I[st] = prefix;
-                }
-            }
+            finish(jj, g0, n_valid, d_sum, d_sum2, bsum.data(), bmiss.data());
         }
     }
 
@@ -530,10 +623,6 @@ inline py::tuple pooled_bin_fast(
         const size_t n_panels = (n_kept + PBLK - 1) / PBLK;
         const size_t Kpad = plan.Kpad;
         const double* __restrict__ Q_pad = plan.Q_pad.data();
-
-        // With a sorted subset each column advances sequentially. For permuted
-        // samples, loading eight scattered values per row hurts locality.
-        const bool ordered_subset = rowmap && std::is_sorted(rowmap, rowmap + N);
 
         // Pass 2: compute QtGc = Q^T G_c in L2-resident row tiles, parallel over 8-SNP panels.
         #pragma omp parallel
