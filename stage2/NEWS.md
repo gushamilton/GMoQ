@@ -1,3 +1,10 @@
+# gmoq 0.9.0.9005
+
+* Stage 1 adds `--per-trait-samples` for pooled-only analyses with numeric
+  phenotypes. Groups with different observed participants can share one
+  PGEN or indexed native BGEN scan. The default for `--pheno-cols` remains
+  a single complete-case sample.
+
 # gmoq 0.9.0.9004
 
 * Stage 1 shares the covariate basis and genotype projection across compatible
