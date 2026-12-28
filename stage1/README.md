@@ -190,3 +190,32 @@ matched counts and outputs on a subset before adopting a new input path.
 The pooled bin kernel reads the pgenlib missing code directly for both C++
 and Blood. Other kernels and mixed jobs receive a NaN-converted buffer.
 No precision reduction or hard-call threshold is applied by this reader.
+
+### Scanning a complete indexed BGEN
+
+For a diploid layout 2 BGEN and its matching .bgi, explicitly request the
+native decoder to avoid constructing a chromosome-length SNP list.
+
+```bash
+gmoq-stage1 --bgen data/chr22.bgen --bgen-decoder native \
+  --pheno pheno.txt --pheno-col bmi --covar covar.txt --fast-inputs \
+  --out results/chr22 --threads 2 --batch-size 32 \
+  --min-sample-match 1 --cov-mode pooled-only
+```
+
+Use `--sample` if required for the sample IDs. Without `--snps`, the native
+reader processes the index in file order, 4,096 retained records at a time.
+SQLite may need temporary space for sorting and duplicate ID checks. Use
+local temporary storage within the approved analysis environment. The
+default batch width for an explicit native scan targets at most 256 MiB
+of float64 dosages per buffer. Compressed records, decoder scratch, sample
+metadata and analysis state need additional space.
+
+Both phased and unphased diploid biallelic records count the first allele.
+For phased records the decoder sums its two haplotype probabilities.
+Use a freshly generated index. The reader checks record counts, offsets
+and decoded identities, and stops on discrepancies. Discard partial results
+from failed runs. Mixed ploidy is unsupported. Zstd needs libzstd at build
+time. The automatic whole-file mode continues to use the general reader.
+It can round fractional dosages differently from the native decoder. Use
+the same decoder for both sides of a performance comparison.

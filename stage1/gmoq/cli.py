@@ -986,9 +986,62 @@ class FilteredBgenIterator:
                 yield var
 
 
+class FullBgenIndex:
+    """Iterate a matching BGI in file order without materialising all variant IDs."""
+
+    window = 4096
+
+    def __init__(self, path, allow_duplicates):
+        self.path = path
+        self.allow_duplicates = allow_duplicates
+        self.index = Path(f"{path}.bgi").resolve()
+        if not self.index.is_file():
+            raise ValueError("A whole-file native BGEN scan requires its .bgi index")
+
+    def windows(self):
+        with open(self.path, "rb") as fh:
+            offset, _, count = struct.unpack("<III", fh.read(12))
+        end = os.path.getsize(self.path)
+        # Filtering is global even when two copies straddle a window boundary.
+        # Let SQLite spill the duplicate table and ordering to temporary storage.
+        con = sqlite3.connect(self.index.as_uri() + "?mode=ro", uri=True)
+        try:
+            con.execute("PRAGMA temp_store=FILE")
+            con.execute("BEGIN")
+            if con.execute("SELECT COUNT(*) FROM Variant").fetchone()[0] != count:
+                raise ValueError("BGEN record count differs from .bgi")
+            repeated = "0"
+            if not self.allow_duplicates:
+                con.execute("CREATE TEMP TABLE dup (id TEXT PRIMARY KEY) WITHOUT ROWID")
+                con.execute("INSERT INTO dup SELECT rsid FROM Variant WHERE rsid != '' "
+                            "GROUP BY rsid HAVING COUNT(*) > 1")
+                repeated = "rsid IN (SELECT id FROM dup)"
+            cur = con.execute("SELECT file_start_position, chromosome, position, rsid, "
+                              f"size_in_bytes, {repeated} FROM Variant ORDER BY file_start_position")
+            records, sizes = [], {}
+            expected = 4 + offset
+            for off, chrom, pos, name, size, duplicate in cur:
+                if off != expected or size <= 0 or off + size > end:
+                    raise ValueError("BGEN and .bgi record boundaries disagree")
+                expected += size
+                if duplicate:
+                    continue
+                records.append((off, chrom, pos, name))
+                sizes[off] = size
+                if len(records) == self.window:
+                    yield records, sizes
+                    records, sizes = [], {}
+            if expected != end:
+                raise ValueError("BGEN size differs from .bgi")
+            if records:
+                yield records, sizes
+        finally:
+            con.close()
+
+
 def get_variants_bgen(bgen_path: str, sample_path: Optional[str],
                       snp_list: Optional[List[str]], allow_multiallelic_rsids: bool = False,
-                      seek_variants: bool = True):
+                      seek_variants: bool = True, whole_native: bool = False):
     """
     Get variants from BGEN file using the bgen package.
     
@@ -1006,6 +1059,12 @@ def get_variants_bgen(bgen_path: str, sample_path: Optional[str],
     log_mem("Using bgen package with delay_parsing...")
     bfile = BgenReader(bgen_path, sample_path=sample_path or '', delay_parsing=True)
     
+    if whole_native and snp_list is None:
+        if not seek_variants:
+            raise ValueError("A native BGEN scan requires indexed access")
+        return FullBgenIndex(bgen_path, allow_multiallelic_rsids), bfile.samples, bfile
+    if snp_list is not None and not snp_list:
+        raise ValueError("Empty SNP selection")
     if snp_list:
         log_mem(f"Fetching {len(snp_list)} specific SNPs using bgen...")
 
@@ -1675,7 +1734,7 @@ def native_bgen_decoder_reason(bgen_path: str, variants) -> Optional[str]:
     """Why the native decoder cannot be used for this input, or None if it can."""
     if not _core.HAVE_CPP or not hasattr(_core.cpp_ext, "bgen_decode_file_block"):
         return "the compiled extension has no native BGEN decoder"
-    if not isinstance(variants, SeekingVariantGenerator):
+    if not isinstance(variants, (SeekingVariantGenerator, FullBgenIndex)):
         return "it needs indexed (.bgi) access to a --snps selection"
     _, compression, layout = bgen_header_info(bgen_path)
     if layout != 2:
@@ -1813,10 +1872,23 @@ def _decode_batches_native(records, bgen_path, bgen_indices, skipped: _SkipCount
     exactly those :func:`_decode_variants_native` yields; this just skips the
     per-variant Python and the column copy.
     """
+    params = (bgen_path, bgen_indices, skipped, n_threads, batch_size, get_buffer,
+              coalesce_gap, max_window)
+    if isinstance(records, FullBgenIndex):
+        for window, sizes in records.windows():
+            yield from _decode_native_window(window, *params, sizes=sizes)
+    else:
+        yield from _decode_native_window(records, *params)
+
+
+def _decode_native_window(records, bgen_path, bgen_indices, skipped, n_threads, batch_size,
+                          get_buffer, coalesce_gap, max_window, *, sizes=None):
     n_samples, compression, _ = bgen_header_info(bgen_path)
     sample_idx = np.ascontiguousarray(bgen_indices, dtype=np.int64)
     offsets = [int(rec[0]) for rec in records]
-    sizes = bgi_record_sizes(bgen_path, offsets)
+    verify_index = sizes is not None
+    if sizes is None:
+        sizes = bgi_record_sizes(bgen_path, offsets)
     chroms = [normalize_chr_label(rec[1]) for rec in records]
     batch_size = max(1, int(batch_size))
     # Batch boundaries: at most batch_size records, never across a chromosome.
@@ -1852,6 +1924,11 @@ def _decode_batches_native(records, bgen_path, bgen_indices, skipped: _SkipCount
                         f"BGEN record at offset {chunk[j]} is {kind} for the native decoder "
                         f"({err}); rerun with --bgen-decoder bgen"
                     )
+                if verify_index:
+                    _, index_chr, index_pos, index_id = records[start + j]
+                    if (rsid != index_id or pos != index_pos or
+                            normalize_chr_label(chrom) != normalize_chr_label(index_chr)):
+                        raise ValueError(f"BGEN record at offset {chunk[j]} disagrees with .bgi")
                 keep.append(j)
                 batch_info.append((rsid, chrom, pos, a0, a1))
             if len(keep) < len(chunk) and keep:
@@ -2283,15 +2360,15 @@ def run_jobs(argv: list, args) -> None:
     J = len(job_lines)
     snp_list = load_snps_list(args.snps) if args.snps else None
     if args.pfile:
-        from .pgen import PgenSource, default_width
+        from .pgen import PgenSource
         source_pgen = PgenSource(args.pfile, snp_list, args.allow_multiallelic_rsids)
         bgen_samples = source_pgen.samples
     else:
-        if not args.snps:
-            raise ValueError("--jobs needs --snps (indexed record access)")
+        if not args.snps and args.bgen_decoder != BGEN_DECODER_NATIVE:
+            raise ValueError("--jobs needs --snps or an explicit --bgen-decoder native")
         variants, bgen_samples, _handle = get_variants_bgen(
             args.bgen, args.sample, snp_list, args.allow_multiallelic_rsids,
-            seek_variants=args.seek_variants)
+            seek_variants=args.seek_variants, whole_native=args.bgen_decoder == BGEN_DECODER_NATIVE)
         reason = native_bgen_decoder_reason(args.bgen, variants)
         if reason is not None:
             raise ValueError(f"--jobs needs the native BGEN decoder: {reason}")
@@ -2369,6 +2446,7 @@ def run_jobs(argv: list, args) -> None:
                    for rows in rows_by_job]
         log_mem(f"--jobs: decoding {len(union)} of {n_file} {kind} sample rows")
         if args.batch_size is None:
+            from .pgen import default_width
             args.batch_size = default_width(len(union))
         ring = [np.empty((len(union), args.batch_size), dtype=np.float64, order='F')
                 for _ in range(R)]
@@ -2377,7 +2455,8 @@ def run_jobs(argv: list, args) -> None:
                                           normalize_chr_label)
         else:
             batches = _decode_batches_native(
-                variants.records, args.bgen, union, skipped,
+                variants if isinstance(variants, FullBgenIndex) else variants.records,
+                args.bgen, union, skipped,
                 n_threads=args.threads, batch_size=args.batch_size, get_buffer=get_buffer,
                 coalesce_gap=int(args.bgen_coalesce_gap * (1 << 20)))
         for batch_info, chrom, k in batches:
@@ -2547,7 +2626,8 @@ def _main(argv, geno_source, run_files):
                         help=argparse.SUPPRESS)
     parser.add_argument('--bgen-decoder', dest='bgen_decoder', choices=list(BGEN_DECODERS),
                         default=BGEN_DECODER_AUTO,
-                        help=argparse.SUPPRESS)
+                        help="Use native with a matching .bgi for a whole-file layout 2 scan. "
+                             "Auto uses the original whole-file reader without --snps.")
     parser.add_argument('--allow-multiallelic-rsids', action='store_true',
                         help='Allow IDs that map to multiple records. By default these are excluded.')
     
@@ -2566,7 +2646,7 @@ def _main(argv, geno_source, run_files):
                              'Must exceed the number of taus. Fewer blocks make the fixed-RIF '
                              'covariance and Stage 2 t calibration noisier and remain approximate.')
     parser.add_argument('--batch-size', dest='batch_size', type=int,
-                        help='SNPs per batch (BGEN 500, PGEN up to 500 or 256 MiB per buffer)')
+                        help='SNPs per batch (BGEN 500, explicit native BGEN and PGEN up to 500 or 256 MiB per buffer)')
     parser.add_argument('--threads', type=int, default=1,
                         help='OpenMP threads for C++ kernel')
     parser.add_argument('--seed', type=int, default=42,
@@ -2636,7 +2716,7 @@ def _main(argv, geno_source, run_files):
     if args.pfile:
         if args.sample or args.bgen_decoder != BGEN_DECODER_AUTO or not args.seek_variants:
             parser.error("--sample, --bgen-decoder and --no-seek-variants are BGEN-only")
-    elif args.batch_size is None:
+    elif args.batch_size is None and args.bgen_decoder != BGEN_DECODER_NATIVE:
         args.batch_size = 500
     if args.blood:
         if args.exact_kernel or not args.bin_kernel:
@@ -2811,7 +2891,7 @@ def _main(argv, geno_source, run_files):
     if geno_source is not None:
         bgen_samples = geno_source.samples
     elif args.pfile:
-        from .pgen import PgenSource, default_width
+        from .pgen import PgenSource
         source_pgen = PgenSource(args.pfile, load_snps_list(args.snps) if args.snps else None,
                                  args.allow_multiallelic_rsids)
         bgen_samples = source_pgen.samples
@@ -2825,7 +2905,7 @@ def _main(argv, geno_source, run_files):
         # Open BGEN and get variants
         variants, bgen_samples, bfile_handle = get_variants_bgen(
             args.bgen, args.sample, snp_list, args.allow_multiallelic_rsids,
-            seek_variants=args.seek_variants
+            seek_variants=args.seek_variants, whole_native=args.bgen_decoder == BGEN_DECODER_NATIVE
         )
 
         # bgen does not expose bit depth on its Python variant object.  It is a per-record
@@ -2841,8 +2921,10 @@ def _main(argv, geno_source, run_files):
             log_mem("Decoding BGEN records natively (parallel zlib + exact float64 dosages)")
         elif args.bgen_decoder == BGEN_DECODER_AUTO:
             log_mem(f"Decoding BGEN records with the bgen package: {native_reason}")
-        native_records = variants.records if use_native_bgen else None
-        variants = iter(variants)
+        if use_native_bgen:
+            native_records = variants if isinstance(variants, FullBgenIndex) else variants.records
+        else:
+            variants = iter(variants)
 
     # Match samples
     kind = "PGEN" if args.pfile else "BGEN"
@@ -2850,9 +2932,10 @@ def _main(argv, geno_source, run_files):
     N_matched = len(bgen_indices)
 
     log_mem(f"Matched {N_matched}/{N} samples to {kind}")
-    if args.pfile and geno_source is None and args.batch_size is None:
+    if geno_source is None and args.batch_size is None:
+        from .pgen import default_width
         args.batch_size = default_width(N_matched)
-        log_mem(f"PGEN dosage buffer width: {args.batch_size} variants")
+        log_mem(f"{kind} dosage buffer width: {args.batch_size} variants")
 
     # A partial sample match is the dangerous case, not a total one. Zero overlap
     # fails loudly downstream; a 3% overlap runs to completion on a small,

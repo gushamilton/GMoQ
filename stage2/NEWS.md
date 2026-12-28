@@ -4,6 +4,7 @@
 * Read PLINK 2 autosomal dosages with optional pgenlib and `--pfile`.
   The default build and estimator continue to use C++. Stage 2 is unchanged.
 * Optional `--fast-inputs` for numeric phenotype and covariate tables.
+* Stream indexed whole-file BGEN with explicit native decoding, including phased diploid records.
 
 # gmoq 0.9.0
 

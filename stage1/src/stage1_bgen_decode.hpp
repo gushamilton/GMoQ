@@ -5,15 +5,18 @@
 // them in parallel with the GIL released: zlib inflate, then the packed
 // probabilities to the allele-1 (first allele) dosage
 //
-//     dosage = (2 * P(11) + P(12)) = (2 * v0 + v1) / (2^B - 1)
+//     unphased dosage = (2 * v0 + v1) / (2^B - 1)
+//     phased dosage   = (    v0 + v1) / (2^B - 1)
+//
+// In the phased case the two integers encode the probability of the first
+// allele on each of the two haplotypes (BGEN 1.2, layout 2).
 //
 // computed exactly in double precision for any bit depth B in 1..32.  The `bgen`
 // package returns float32 (2 - alt_dosage carries ~1e-7 rounding); this is the
 // exact value of the stored integers.  Samples flagged missing in the ploidy
 // byte get NaN, which the Stage 1 kernels mean-impute.
 //
-// Phased records, ploidy other than 2, and zstd compression are not handled
-// here: the record is flagged UNSUPPORTED and the caller falls back to `bgen`.
+// Non-diploid records are unsupported. Zstd requires a build with libzstd.
 
 #ifndef GMOQ_STAGE1_BGEN_DECODE_HPP
 #define GMOQ_STAGE1_BGEN_DECODE_HPP
@@ -224,7 +227,8 @@ inline void decode_record(const uint8_t* rec, size_t rec_len, int compression,
     const uint8_t phased = g.read<uint8_t>();
     const uint8_t B = g.read<uint8_t>();
     if (!g.ok()) { meta.status = REC_CORRUPT; meta.error = "truncated genotype header"; return; }
-    if (phased != 0) { meta.status = REC_UNSUPPORTED; meta.error = "phased"; return; }
+    if (phased > 1) { meta.status = REC_CORRUPT; meta.error = "phased"; return; }
+    const uint32_t weight = phased ? 1u : 2u;
     if (B < 1 || B > 32) { meta.status = REC_CORRUPT; meta.error = "bit depth"; return; }
     const uint64_t prob_bits = static_cast<uint64_t>(N) * 2u * B;
     if (g.offset() + (prob_bits + 7) / 8 > data_len) {
@@ -239,7 +243,7 @@ inline void decode_record(const uint8_t* rec, size_t rec_len, int compression,
             const int64_t i = idx[m];
             out[m] = (ploidy[i] & 0x80u)
                 ? nan
-                : static_cast<double>(2u * probs[2 * i] + probs[2 * i + 1]) * inv255;
+                : static_cast<double>(weight * probs[2 * i] + probs[2 * i + 1]) * inv255;
         }
     } else {
         const double inv_denom = 1.0 / static_cast<double>((1ull << B) - 1ull);
@@ -249,7 +253,7 @@ inline void decode_record(const uint8_t* rec, size_t rec_len, int compression,
             const uint64_t bit = static_cast<uint64_t>(i) * 2u * B;
             const uint64_t v0 = read_bits(probs, bit, B);
             const uint64_t v1 = read_bits(probs, bit + B, B);
-            out[m] = static_cast<double>(2u * v0 + v1) * inv_denom;
+            out[m] = static_cast<double>(weight * v0 + v1) * inv_denom;
         }
     }
     meta.status = REC_OK;

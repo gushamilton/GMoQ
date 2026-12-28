@@ -510,7 +510,8 @@ def test_cli_native_and_bgen_decoders_agree(data, monkeypatch, tmp_path):
     assert rows_nat == rows_bgen        # hard-call genotypes: identical text output
 
 
-def test_jobs_outputs_identical_to_separate_runs(data, monkeypatch, tmp_path):
+@pytest.mark.parametrize("whole", [False, True])
+def test_jobs_outputs_identical_to_separate_runs(data, monkeypatch, tmp_path, whole):
     threads = "2"
     local = _indexed_copy(data, tmp_path)
     rng = np.random.default_rng(5)
@@ -526,6 +527,9 @@ def test_jobs_outputs_identical_to_separate_runs(data, monkeypatch, tmp_path):
     snps = _snps_file(tmp_path)
     shared = ["--bgen", str(local["bgen"]), "--snps", str(snps), "--taus", TAU_ARG,
               "--blocks", "20", "--seed", "1", "--batch-size", "2", "--threads", threads]
+    if whole:
+        shared = ["--bgen", str(local["bgen"]), "--bgen-decoder", "native", "--taus", TAU_ARG,
+                  "--blocks", "20", "--seed", "1", "--threads", threads, "--fast-inputs"]
     jobs = [
         f"--pheno {pheno2} --pheno-col y --covar {local['covar']} --keep {keep_a} "
         f"--loco-preds {local['loco']} --loco-mode covariate --cov-mode pooled --out {tmp_path / 'j1'}",
@@ -779,3 +783,55 @@ def test_blood_cli_files(data, tmp_path):
     for suffix in (".stage1.tsv.gz", ".sigma0.tsv.gz"):
         with gzip.open(tmp_path / ("cpp" + suffix)) as a, gzip.open(tmp_path / ("blood" + suffix)) as b:
             assert a.read() == b.read()
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_whole_file_native_windows(data, monkeypatch, tmp_path, allow):
+    local = _indexed_copy(data, tmp_path)
+    monkeypatch.setattr(cli.FullBgenIndex, "window", 2)
+    extra = ["--allow-multiallelic-rsids"] if allow else []
+    common = ["--bgen-decoder", "native", "--cov-mode", "pooled-only", *extra]
+    selected = _run(monkeypatch, local, tmp_path/"selected", *common,
+                    "--snps", str(_snps_file(tmp_path)))
+    full = _run(monkeypatch, local, tmp_path/"full", *common, "--fast-inputs")
+    assert selected == full and len(full) >= len(RSIDS)
+    with sqlite3.connect(f"{local['bgen']}.bgi") as con:
+        con.execute("UPDATE Variant SET position=1000000 WHERE rsid='rs1'")
+    with pytest.raises(ValueError, match="disagrees with .bgi"):
+        _run(monkeypatch, local, tmp_path/"wrong_index", *common)
+    with sqlite3.connect(f"{local['bgen']}.bgi") as con:
+        con.execute("DELETE FROM Variant WHERE rsid='rs1'")
+    with pytest.raises(ValueError, match="record count"):
+        _run(monkeypatch, local, tmp_path/"partial", *common)
+
+
+def test_empty_snps_never_means_whole_genome(data, tmp_path, monkeypatch):
+    ids = tmp_path/"empty.snps"
+    ids.write_text("")
+    with pytest.raises(ValueError, match="Empty SNP selection"):
+        _run(monkeypatch, data, tmp_path/"none", "--snps", str(ids))
+
+
+@pytest.mark.parametrize("bits", [8, 12, 16])
+def test_native_phased_haplotype_dosage(tmp_path, bits):
+    from bgen import BgenWriter
+    path = tmp_path / "phased.bgen"
+    rng = np.random.default_rng(52)
+    n = 269
+    # Exactly representable fractions in the specified on-disk grid.
+    scale = (1 << bits) - 1
+    hap = rng.integers(0, scale + 1, (n, 2)) / scale
+    hap[:4] = [[0, 0], [1, 1], [0, 1], [1, 0]]
+    hap[5] = np.nan
+    prob = np.column_stack([hap[:, 0], 1 - hap[:, 0], hap[:, 1], 1 - hap[:, 1]])
+    with BgenWriter(str(path), n_samples=n, samples=[f"s{i}" for i in range(n)],
+                    compression="zlib") as writer:
+        writer.add_variant(varid="v", rsid="rs1", chrom="1", pos=100, alleles=["G", "C"],
+                           genotypes=prob, phased=True, ploidy=2, bit_depth=bits)
+    records = cli.query_bgi_records_for_rsids(str(path), {"rs1"})
+    idx = rng.permutation(n)
+    got = list(cli._decode_variants_native(records, str(path), idx, cli._SkipCount(),
+                                            n_threads=1, block_size=1))
+    assert len(got) == 1
+    np.testing.assert_allclose(got[0][2], hap.sum(axis=1)[idx], rtol=0, atol=5e-16,
+                               equal_nan=True)
