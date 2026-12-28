@@ -176,3 +176,13 @@ gmoq-stage1 --pfile data/chr22 --pheno pheno.txt --pheno-col bmi \
   and targets at most 256 MiB per buffer. Sample metadata, PVAR metadata,
   duplicate checks and model state use additional memory. Use one chromosome
   per fileset. The optional `--blood` flag uses the same PGEN reader.
+
+### Reading large phenotype and covariate tables
+
+Add `--fast-inputs` with either genotype format to read selected numeric
+columns with NumPy. This can reduce start-up time and memory when many
+samples share one covariate file. It changes neither the genotype decoder
+nor the estimator. String FIDs retain leading zeroes. Keep lists, complete
+case selection and warnings about numeric -9 values still apply. LOCO and
+tables the numeric reader cannot parse use the general reader. Compare
+matched counts and outputs on a subset before adopting a new input path.

@@ -679,15 +679,101 @@ def _warn_dropped_and_suspect(dropped: Counter, suspect: Counter) -> None:
                        "as a number; if it means missing, recode it to NA.")
 
 
+def _read_numeric_table(path, names, *, covariates=False):
+    """Read just the selected fields. The FID stays a string, including zeroes."""
+    with open(path) as f:
+        header = f.readline().split()
+        if len(header) != len(set(header)) or "FID" not in header:
+            raise ValueError("non-unique or missing header")
+        if covariates:
+            names = resolve_covar_cols(names, [x for x in header if x not in ("FID", "IID")])
+        if not names or "FID" in names or len(names) != len(set(names)):
+            raise ValueError("empty or repeated column request")
+        numeric = [header.index(x) for x in names]
+        cols = [header.index("FID"), *numeric]
+        dtype = [("fid", object), ("values", np.float64, (len(names),))]
+        # Also require the last field: a short row must take the legacy path
+        # even if it has every requested value.
+        if len(header) - 1 not in cols:
+            cols.append(len(header)-1)
+            dtype.append(("unused", object))
+        opts = dict(dtype=dtype, usecols=cols, comments=None, ndmin=1, encoding="utf-8")
+        start = f.tell()
+        try:
+            rows = np.loadtxt(f, **opts)
+        except ValueError:
+            # Literal NA needs a converter. Keep Python out of the common
+            # case of complete numeric fields (e.g. principal components).
+            f.seek(start)
+            rows = np.loadtxt(f, **opts, converters={j: _input_float for j in numeric})
+        if not len(rows):
+            raise ValueError("empty input table")
+    return rows["fid"], rows["values"], names
+
+
+def _input_float(s):
+    return np.nan if s == "NA" else float(s)
+
+
+def _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_cols):
+    """CLI fast path without LOCO. Retain phenotype order and drop reason priority."""
+    ids, y, names = _read_numeric_table(pheno_file, pheno_cols)
+    keep = np.ones(len(ids), dtype=bool)
+    if keep_file:
+        wanted = read_keep_ids(keep_file)
+        keep = np.fromiter((s in wanted for s in ids), dtype=bool, count=len(ids))
+    dropped, suspect = Counter(), Counter()
+    missing = np.isnan(y).any(axis=1)
+    dropped["with a missing (NA) phenotype"] = int(np.count_nonzero(keep & missing))
+    keep &= ~missing
+    if covar_file:
+        fids, x, covar_cols = _read_numeric_table(covar_file, covar_cols, covariates=True)
+        # A repeated covariate FID has last-row semantics in the original loader.
+        # Preserve them even if the two input orders differ.
+        if not np.array_equal(fids, ids) or len(set(fids)) != len(fids):
+            lookup = {s: i for i, s in enumerate(fids)}
+            ix = np.fromiter((lookup.get(s, -1) for s in ids), dtype=np.int64, count=len(ids))
+            dropped["with no row in the covariate file (matched on FID)"] = int(
+                np.count_nonzero(keep & (ix < 0)))
+            keep &= ix >= 0
+            x = x[ix]
+        missing = np.isnan(x).any(axis=1)
+        dropped["with a missing (NA) covariate"] = int(np.count_nonzero(keep & missing))
+        keep &= ~missing
+    else:
+        if covar_cols is not None:
+            raise ValueError("covariate file needed")
+        covar_cols = []
+    ids = ids[keep].tolist()
+    X = np.ones((len(ids), 1+len(covar_cols)), dtype=np.float64)
+    if covar_file:
+        X[:, 1:] = x[keep]
+    values = {name: y[keep, j] for j, name in enumerate(names)}
+    for columns, matrix in ((names, y[keep]), (covar_cols, X[:, 1:])):
+        for code in SUSPECT_MISSING_CODES:
+            for col, count in zip(columns, np.count_nonzero(matrix == code, axis=0)):
+                if count:
+                    suspect[(col, code)] += int(count)
+    _warn_dropped_and_suspect(+dropped, suspect)
+    log_mem(f"Loaded {len(ids)} samples with valid phenotypes (numeric table reader)")
+    return ids, [], values, X, list(covar_cols)
+
+
 def load_analysis_inputs(pheno_file: str, pheno_cols: list[str], covar_file: Optional[str],
                          keep_file: Optional[str] = None,
-                         covar_cols: Optional[list[str]] = None) -> tuple:
+                         covar_cols: Optional[list[str]] = None, *, fast=False) -> tuple:
     """Load phenotypes/covariates and return aligned raw inputs for analysis.
 
     Returns ``(sample_ids, sample_aliases, y_values, X, covar_cols)`` where
     ``covar_cols`` are the covariate columns resolved against the file, in the
-    order they occupy ``X`` after the intercept.
+    order they occupy ``X`` after the intercept. With ``fast=True`` the numeric
+    reader may omit aliases, so only use it when LOCO matching is disabled.
     """
+    if fast:
+        try:
+            return _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_cols)
+        except (ValueError, TypeError, IndexError):
+            log_mem("Non-standard table, using the general input reader")
     keep_set = None
     if keep_file:
         log_mem(f"Loading sample keep list from {keep_file}")
@@ -994,6 +1080,9 @@ def get_variants_bgen(bgen_path: str, sample_path: Optional[str],
 
 def match_samples(bgen_samples: list, sample_ids: list, kind="BGEN"):
     """Match phenotype samples to BGEN samples and return indices."""
+    if (isinstance(bgen_samples, list) and isinstance(sample_ids, list)
+            and bgen_samples == sample_ids and len(set(sample_ids)) == len(sample_ids)):
+        return np.ones(len(sample_ids), dtype=bool), np.arange(len(sample_ids), dtype=np.int64)
     duplicated_bgen = [sample for sample, count in Counter(bgen_samples).items() if count > 1]
     if duplicated_bgen:
         preview = ", ".join(map(str, duplicated_bgen[:5]))
@@ -2426,6 +2515,9 @@ def _main(argv, geno_source, run_files):
                              'absolute, SEs ~2e-15 relative). Use this to reproduce historical '
                              'output byte for byte; it is about 5x slower.')
     parser.set_defaults(exact_kernel=False)
+    parser.add_argument('--fast-inputs', action='store_true',
+                        help='Use NumPy for selected phenotype and covariate columns. '
+                             'LOCO and non-standard inputs use the general reader.')
     parser.add_argument('--blood', action='store_true',
                         help='Experimental Blood dosage scan (requires a Blood-enabled build '
                              'and --cov-mode pooled-only).')
@@ -2652,7 +2744,8 @@ def _main(argv, geno_source, run_files):
     if use_multi:
         log_mem(f"Loading {len(pheno_cols)} phenotypes in one pass...")
     sample_ids, sample_aliases, y_values_raw, X_full, covar_cols_used = load_analysis_inputs(
-        args.pheno, pheno_cols, args.covar, keep_file=args.keep, covar_cols=covar_cols
+        args.pheno, pheno_cols, args.covar, keep_file=args.keep, covar_cols=covar_cols,
+        fast=args.fast_inputs and not args.loco_preds
     )
     y_values_full = {col: np.asarray(values, dtype=np.float64) for col, values in y_values_raw.items()}
     loco_predictions = None
