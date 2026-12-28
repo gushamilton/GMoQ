@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- **Stage 1:** Python >= 3.10, a C++ compiler with OpenMP, Armadillo and zlib (headers
+- **Stage 1:** Python >= 3.10, a C++ compiler with OpenMP, and zlib (headers
   included: `zlib1g-dev` on Debian/Ubuntu). libdeflate is used if present, for faster BGEN
   decoding. The conda environment (`stage1/environment.yml`) provides all of them, on Linux and
   macOS.
@@ -20,14 +20,11 @@ python -c "from gmoq import core; print(core.HAVE_CPP)"   # must print True
 **Without conda:**
 
 ```bash
-brew install armadillo libomp          # macOS
-# sudo apt install libarmadillo-dev    # Debian/Ubuntu
+brew install libomp                    # macOS
+# sudo apt install zlib1g-dev          # Debian/Ubuntu
 python3 -m venv venv && . venv/bin/activate
 pip install ./stage1
 ```
-
-If Armadillo is somewhere else, set `ARMADILLO_DIR` to its prefix (the folder holding
-`include/armadillo` and `lib/`). If it is missing, the build stops and says how to install it.
 
 **OpenMP.** The build uses the first OpenMP setup that works: `-fopenmp` (GCC, conda's clang),
 or Apple clang with a separately installed libomp. If none works it still builds, single-threaded,

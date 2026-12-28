@@ -34,32 +34,6 @@ def _brew_prefix(formula):
         return None
 
 
-def find_armadillo():
-    """(include_dir, lib_dir) of an Armadillo install, or None.
-
-    Looks in $ARMADILLO_DIR, the active conda environment, Homebrew and the system
-    prefixes, in that order.
-    """
-    prefixes = [os.environ.get('ARMADILLO_DIR'), os.environ.get('CONDA_PREFIX'),
-                _brew_prefix('armadillo'), '/opt/homebrew', '/usr/local', '/usr']
-    for p in dict.fromkeys(p for p in prefixes if p):
-        inc = os.path.join(p, 'include')
-        if not os.path.exists(os.path.join(inc, 'armadillo')):
-            continue
-        for sub in ('lib', 'lib64', 'lib/x86_64-linux-gnu', 'lib/aarch64-linux-gnu'):
-            d = os.path.join(p, sub)
-            if os.path.isdir(d) and any(f.startswith('libarmadillo') for f in os.listdir(d)):
-                return inc, d
-    return None
-
-ARMADILLO_MISSING = (
-    "Armadillo (C++ linear algebra library) was not found. Install it with one of:\n"
-    "  conda env create -f environment.yml   (recommended; see README)\n"
-    "  brew install armadillo                (macOS)\n"
-    "  apt install libarmadillo-dev          (Debian/Ubuntu)\n"
-    "or point ARMADILLO_DIR at a prefix containing include/armadillo and lib/libarmadillo*."
-)
-
 # ISA flags for the C++ kernel. The default is EMPTY: the portable x86-64 SSE2
 # (or arm64) baseline, chosen for portability. The extension is often built once
 # on a shared filesystem and imported on whatever node a job lands on, and a
@@ -90,7 +64,6 @@ def resolve_arch_flags(env=None):
 
 
 _arch_flags = resolve_arch_flags()
-_arma = find_armadillo()
 
 
 def find_libdeflate():
@@ -140,10 +113,10 @@ def find_libzstd():
 
 _deflate = find_libdeflate()
 _zstd = find_libzstd()
-_inc_dirs = [get_pybind_include()] + ([_arma[0]] if _arma else [])
-_lib_dirs = [_arma[1]] if _arma else []
-_link_args = ['-Wl,-rpath,' + _arma[1]] if _arma else []
-_libs = ['armadillo', 'z']
+_inc_dirs = [get_pybind_include()]
+_lib_dirs = []
+_link_args = []
+_libs = ['z']
 _macros = []
 if _deflate:
     _inc_dirs.append(_deflate[0])
@@ -169,8 +142,7 @@ ext_modules = [
                  'src/stage1_bgen_decode.hpp'],
         include_dirs=_inc_dirs,
         library_dirs=_lib_dirs,
-        # An explicit rpath: on macOS setuptools' runtime_library_dirs emits -L only,
-        # which leaves @rpath/libarmadillo unresolvable outside conda.
+        # Explicit rpath for optional native libraries (libdeflate/libzstd) outside default paths.
         extra_link_args=_link_args,
         libraries=_libs,
         define_macros=_macros,
@@ -226,8 +198,6 @@ class BuildExt(build_ext):
         # Remove -Wstrict-prototypes (not valid for C++)
         if '-Wstrict-prototypes' in self.compiler.compiler_so:
             self.compiler.compiler_so.remove('-Wstrict-prototypes')
-        if _arma is None:
-            raise SystemExit('\n' + ARMADILLO_MISSING + '\n')
         flags = None
         if os.environ.get('GMOQ_STAGE1_OPENMP', '1') != '0':
             flags = next((c for c in openmp_candidates() if self._openmp_works(*c)), None)
