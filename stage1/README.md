@@ -1,6 +1,6 @@
 # Stage 1: RIF quantile GWAS (`gmoq-stage1`)
 
-For every SNP in a BGEN file, Stage 1 estimates its effect on 45 quantiles of the phenotype
+For every SNP in a BGEN or PLINK 2 fileset, Stage 1 estimates its effect on 45 quantiles of the phenotype
 (unconditional quantile regression via the recentered influence function, RIF) and the
 covariance of those effects across quantiles. Stage 2 reads the output.
 
@@ -29,15 +29,16 @@ gmoq-stage1 \
 - **`--bgen`**: BGEN v1.2 dosages. Effects are per copy of allele 1 (`effect_allele` in the
   output). Index it with `bgenix -index` and pass `--snps`: Stage 1 then reads only those
   variants and decodes them in parallel, which is much faster.
+- **`--pfile`** accepts a PLINK 2 prefix. See [PLINK 2 filesets](#plink-2-filesets).
 - **`--pheno`**: space- or tab-delimited, header `FID IID <columns>`, the raw phenotype (Stage 1
-  builds the RIF itself). The first column (FID) must equal the BGEN sample IDs. Only `NA` means
+  builds the RIF itself). FID must match BGEN sample IDs or the unique PSAM IIDs. Only `NA` means
   missing.
 - **`--covar`** (optional): same layout. All non-ID columns are used unless you pass
   `--covar-col`. Covariates are projected out of the RIF and the genotypes, not out of Y.
 - **`--sample`**: only if the BGEN does not embed sample IDs.
 
 The log reports the samples loaded, the rows dropped and why, and the samples matched to the
-BGEN. Read it.
+genotype file. Read it.
 
 ### Options you are likely to use
 
@@ -114,3 +115,75 @@ python -m pytest stage1/tests -q
 ```
 
 How the method works: [../docs/METHOD.md](../docs/METHOD.md).
+
+## PLINK 2 filesets
+
+Install the optional input reader with `python -m pip install './stage1[pgen]'`
+from the repository root. Supply a prefix with .pgen, .psam and either .pvar
+or .pvar.zst. This reads dosages directly without a BGEN conversion.
+
+```bash
+gmoq-stage1 --pfile data/chr22 --pheno pheno.txt --pheno-col bmi \
+  --covar covar.txt --out results/chr22 --threads 2 --batch-size 32 \
+  --min-sample-match 1 --cov-mode pooled-only
+```
+
+- **Identity.** Match the phenotype FID column to unique PSAM IID strings.
+  Family IDs alone are insufficient. Check the matched count. This example
+  requires every retained phenotype row to match.
+- **Allele.** Count PVAR REF copies, using stored dosages where present and
+  hard calls otherwise. The output names REF as effect allele. The reader
+  maps missing genotype calls to missing dosages. For cross-format checks,
+  align the BGEN first allele to REF and account for dosage quantisation.
+  The pooled bin kernel handles the pgenlib missing code directly. Other
+  kernels and mixed jobs receive a NaN-converted buffer.
+- **Variants.** Use stable PVAR IDs. Repeated IDs are excluded unless
+  `--allow-multiallelic-rsids` is supplied. Multiallelic records are skipped.
+  This reader supports diploid autosomes 1–22. Use `--snps` for a subset or
+  omit it for a full scan. Use `--jobs` for distinct sample sets sharing one
+  pass or `--pheno-cols` for a complete-case panel.
+- **Memory.** Only selected samples are decoded. With N samples and width B,
+  two float64 buffers use 16 × N × B bytes (one with `--no-pipeline`, three
+  for `--jobs` on the union of samples). Default PGEN width is at most 500
+  and targets at most 256 MiB per buffer. Sample metadata, PVAR metadata,
+  duplicate checks and model state use additional memory. Use one chromosome
+  per fileset.
+
+## Reading large phenotype and covariate tables
+
+Add `--fast-inputs` with either genotype format to read selected numeric
+columns with NumPy. This can reduce start-up time and memory when many
+samples share one covariate file. It changes neither the genotype decoder
+nor the estimator. String FIDs retain leading zeroes. Keep lists, complete
+case selection and warnings about numeric -9 values still apply. LOCO and
+tables the numeric reader cannot parse use the general reader. Compare
+matched counts and outputs on a subset before adopting a new input path.
+
+## Scanning a complete indexed BGEN
+
+For a diploid layout 2 BGEN and its matching .bgi, explicitly request the
+native decoder to avoid constructing a chromosome-length SNP list.
+
+```bash
+gmoq-stage1 --bgen data/chr22.bgen --bgen-decoder native \
+  --pheno pheno.txt --pheno-col bmi --covar covar.txt --fast-inputs \
+  --out results/chr22 --threads 2 --batch-size 32 \
+  --min-sample-match 1 --cov-mode pooled-only
+```
+
+Use `--sample` if required for the sample IDs. Without `--snps`, the native
+reader processes the index in file order, 4,096 retained records at a time.
+SQLite may need temporary space for sorting and duplicate ID checks. Use
+local temporary storage within the approved analysis environment. The
+default batch width for an explicit native scan targets at most 256 MiB
+of float64 dosages per buffer. Compressed records, decoder scratch, sample
+metadata and analysis state need additional space.
+
+Both phased and unphased diploid biallelic records count the first allele.
+For phased records the decoder sums its two haplotype probabilities.
+Use a freshly generated index. The reader checks record counts, offsets
+and decoded identities, and stops on discrepancies. Discard partial results
+from failed runs. Mixed ploidy is unsupported. Zstd needs libzstd at build
+time. The automatic whole-file mode continues to use the general reader.
+It can round fractional dosages differently from the native decoder. Use
+the same decoder for both sides of a performance comparison.

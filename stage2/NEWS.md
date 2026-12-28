@@ -1,3 +1,10 @@
+# gmoq 0.9.0.9001
+
+* Read PLINK 2 autosomal dosages with optional pgenlib and `--pfile`.
+* Optional `--fast-inputs` for numeric phenotype and covariate tables.
+* Stream indexed whole-file BGEN with explicit native decoding, including phased diploid records.
+* Isolate jackknife block assignment across concurrent jobs while keeping each seed’s single-run sequence.
+
 # gmoq 0.9.0
 
 * Stage 1 can write a lossless Pcodec archive with `--cov-mode pooled-only
