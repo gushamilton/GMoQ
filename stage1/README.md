@@ -73,6 +73,35 @@ gmoq-stage1 --jobs jobs.txt --bgen data/chr22.bgen --snps hm3_chr22.txt --thread
 Stage 1 reads each variant once and stores dosages only for samples matched to at least one
 analysis. Each line uses its own matched samples and produces the same output as running it alone.
 
+### Full sample and two halves in one pass
+
+For the same phenotype, reuse the same input paths and column selections on
+the command line. Put the following three lines in `split.txt`.
+
+```text
+--out results/full
+--keep A.txt --out results/A
+--keep B.txt --out results/B
+```
+
+```bash
+gmoq-stage1 --pfile data/chr22 --jobs split.txt --pheno pheno.txt \
+  --pheno-col bmi --covar covar.txt --fast-inputs --threads 3 \
+  --batch-size 32 --min-sample-match 1 --cov-mode pooled-only
+```
+
+For an indexed BGEN, replace `--pfile data/chr22` with
+`--bgen data/chr22.bgen --bgen-decoder native`. To run only the halves,
+omit the first line of `split.txt`. Each job fits its own quantiles, density,
+covariate basis and covariance. Each fit needs additional time and memory.
+For smaller pooled output add `--output-format pcodec` with the Pcodec extra installed.
+
+Prepare the keep lists in advance. Check that the two lists are disjoint
+and cover the intended sample after exclusions. Stage 1 allows overlapping
+jobs and does not enforce a partition. For prediction, keep related
+participants together and fit any training-dependent adjustments within
+each training fold. A full-sample fit includes both halves.
+
 ### Outputs
 
 | file | contents |
@@ -135,8 +164,9 @@ gmoq-stage1 --pfile data/chr22 --pheno pheno.txt --pheno-col bmi \
   hard calls otherwise. The output names REF as effect allele. The reader
   maps missing genotype calls to missing dosages. For cross-format checks,
   align the BGEN first allele to REF and account for dosage quantisation.
-  The pooled bin kernel handles the pgenlib missing code directly. Other
-  kernels and mixed jobs receive a NaN-converted buffer.
+  The pooled bin kernel handles the pgenlib missing code directly. A shared
+  scan uses this path only when all jobs support it. If any job needs the
+  exact or jackknife kernel the reader converts missing values to NaN for all jobs.
 - **Variants.** Use stable PVAR IDs. Repeated IDs are excluded unless
   `--allow-multiallelic-rsids` is supplied. Multiallelic records are skipped.
   This reader supports diploid autosomes 1–22. Use `--snps` for a subset or
@@ -158,6 +188,11 @@ nor the estimator. String FIDs retain leading zeroes. Keep lists, complete
 case selection and warnings about numeric -9 values still apply. LOCO and
 tables the numeric reader cannot parse use the general reader. Compare
 matched counts and outputs on a subset before adopting a new input path.
+
+Within one `--jobs` run the numeric reader parses each distinct combination
+of path, table type and ordered column selection once. It retains those
+source columns through sample matching. Each job applies its own filters.
+The reader releases the shared tables before allocating the genotype buffers.
 
 ## Scanning a complete indexed BGEN
 

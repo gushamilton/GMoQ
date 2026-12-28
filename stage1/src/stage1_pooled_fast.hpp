@@ -531,6 +531,10 @@ inline py::tuple pooled_bin_fast(
         const size_t Kpad = plan.Kpad;
         const double* __restrict__ Q_pad = plan.Q_pad.data();
 
+        // With a sorted subset each column advances sequentially. For permuted
+        // samples, loading eight scattered values per row hurts locality.
+        const bool ordered_subset = rowmap && std::is_sorted(rowmap, rowmap + N);
+
         // Pass 2: compute QtGc = Q^T G_c in L2-resident row tiles, parallel over 8-SNP panels.
         #pragma omp parallel
         {
@@ -542,9 +546,11 @@ inline py::tuple pooled_bin_fast(
                 const size_t p0 = static_cast<size_t>(ip) * PBLK;
                 const size_t np = std::min<size_t>(PBLK, n_kept - p0);
                 size_t cols_p[PBLK];
+                const double* src_p[PBLK];
                 double gm_p[PBLK];
                 for (size_t p = 0; p < np; p++) {
                     cols_p[p] = kept[p0 + p];
+                    src_p[p] = G_ptr + cols_p[p] * N_src;
                     gm_p[p] = gmean_all[cols_p[p]];
                 }
 
@@ -552,24 +558,35 @@ inline py::tuple pooled_bin_fast(
 
                 for (size_t i0 = 0; i0 < N; i0 += RBLK) {
                     const size_t rlen = std::min<size_t>(RBLK, N - i0);
-                    // Zero padding columns once if np < PBLK.
-                    if (np < PBLK) {
-                        std::fill(gt.begin(), gt.begin() + rlen * PBLK, 0.0);
-                    }
-                    for (size_t p = 0; p < np; p++) {
-                        const double gm = gm_p[p];
-                        double* __restrict__ dst = gt.data() + p;
-                        if (rowmap == nullptr) {
-                            const double* __restrict__ col = G_ptr + cols_p[p] * N_src + i0;
-                            for (size_t r = 0; r < rlen; r++) {
-                                const double v = col[r];
-                                dst[r * PBLK] = observed<Pgen>(v) ? (v - gm) : 0.0;
+                    if (ordered_subset && np == PBLK) {
+                        // Gather each source row once and write a contiguous 8-SNP row.
+                        for (size_t r = 0; r < rlen; r++) {
+                            const size_t i = static_cast<size_t>(rowmap[i0 + r]);
+                            double* __restrict__ dst = gt.data() + r * PBLK;
+                            for (size_t p = 0; p < PBLK; p++) {
+                                const double v = src_p[p][i];
+                                dst[p] = observed<Pgen>(v) ? (v - gm_p[p]) : 0.0;
                             }
-                        } else {
-                            const double* __restrict__ col = G_ptr + cols_p[p] * N_src;
-                            for (size_t r = 0; r < rlen; r++) {
-                                const double v = col[rowmap[i0 + r]];
-                                dst[r * PBLK] = observed<Pgen>(v) ? (v - gm) : 0.0;
+                        }
+                    } else {
+                        if (np < PBLK) {
+                            std::fill(gt.begin(), gt.begin() + rlen * PBLK, 0.0);
+                        }
+                        for (size_t p = 0; p < np; p++) {
+                            const double gm = gm_p[p];
+                            double* __restrict__ dst = gt.data() + p;
+                            if (rowmap == nullptr) {
+                                const double* __restrict__ col = src_p[p] + i0;
+                                for (size_t r = 0; r < rlen; r++) {
+                                    const double v = col[r];
+                                    dst[r * PBLK] = observed<Pgen>(v) ? (v - gm) : 0.0;
+                                }
+                            } else {
+                                const double* __restrict__ col = src_p[p];
+                                for (size_t r = 0; r < rlen; r++) {
+                                    const double v = col[rowmap[i0 + r]];
+                                    dst[r * PBLK] = observed<Pgen>(v) ? (v - gm) : 0.0;
+                                }
                             }
                         }
                     }

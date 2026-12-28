@@ -613,6 +613,29 @@ def test_pooled_rowmap_with_missing_dosages(data, covariates):
         np.testing.assert_array_equal(got, want)
 
 
+@pytest.mark.parametrize("raw", [False, True])
+def test_pooled_ordered_subset_matches_gathered_rows(raw):
+    """Exercise full and partial panels, a second row tile and excluded sites."""
+    rng = np.random.default_rng(52)
+    rows = np.sort(rng.choice(4133, 2051, replace=False))
+    g = np.asfortranarray(rng.uniform(0., 2., size=(4133, 19)))
+    missing = -9. if raw else np.nan
+    g[::43] = missing
+    g[:, 2] = missing
+    g[:, 7] = 0.
+    x = rng.normal(size=(len(rows), 11))
+    x[:, 0] = 1.
+    plan = core.make_pooled_bin_plan(rng.normal(size=len(rows)), TAUS, np.linalg.qr(x)[0])
+    gathered = g[rows]
+    if raw:
+        gathered[gathered == -9.] = np.nan
+    for width in (9, 10, 11, 19):
+        got = core.compute_pooled_binned(g[:, :width], plan, rowmap=rows, pgen_raw=raw)
+        want = core.compute_pooled_binned(gathered[:, :width], plan)
+        for a, b in zip(got, want):
+            np.testing.assert_array_equal(a, b)
+
+
 @pytest.mark.parametrize("mode", ["binned", "dense", "mixed"])
 def test_jobs_decode_final_sample_union(data, monkeypatch, tmp_path, mode):
     """Decode only matched rows, preserving each analysis's independent row order."""
@@ -695,6 +718,56 @@ def test_jobs_decode_final_sample_union(data, monkeypatch, tmp_path, mode):
         out = tmp_path / f"separate{j}"
         cli.main(shared + job + ["--out", str(out)])
         _assert_jobs_products_equal(tmp_path / f"job{j}", out)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_jobs_share_numeric_inputs_across_keep_lists(data, monkeypatch, tmp_path, fallback):
+    """Full and split scans share parsing but retain job-specific rows and warnings."""
+    import shlex
+
+    local = _indexed_copy(data, tmp_path)
+    pheno = tmp_path / "pheno.txt"
+    covar = tmp_path / "covar.txt"
+    with pheno.open("w") as fh:
+        fh.write("FID y\n")
+        for i, y in enumerate(data["y"]):
+            value = {11: "bad" if fallback else "NA", 14: "-9"}.get(i, f"{y:.17g}")
+            fh.write(f"S{i:04d} {value}\n")
+    with covar.open("w") as fh:
+        fh.write("FID c1 c2\nS0002 0 0\n")  # final row per FID wins
+        for i in reversed(range(N - 1)):  # one missing match
+            c1, c2 = data["C"][i]
+            fh.write(f"S{i:04d} {'NA' if i == 75 else c1} {c2}\n")
+    shared = ["--bgen", str(local["bgen"]), "--snps", str(_snps_file(tmp_path)),
+              "--pheno", str(pheno), "--pheno-col", "y", "--covar", str(covar),
+              "--fast-inputs", "--taus", TAU_ARG, "--blocks", "20", "--threads", "3",
+              "--cov-mode", "pooled-only"]
+    jobs = [[]]
+    for j in range(2):
+        keep = _write_keep(tmp_path / f"{j}.keep", [f"S{i:04d}" for i in range(j, N, 2)])
+        jobs.append(["--keep", keep])
+    job_file = tmp_path / "jobs.txt"
+    job_file.write_text("".join(shlex.join(job + ["--out", str(tmp_path / f"job{j}")]) + "\n"
+                                for j, job in enumerate(jobs)))
+    reads, warnings = [], []
+    read = cli._read_numeric_table
+
+    def observe(path, *args, **kwargs):
+        reads.append(path)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_read_numeric_table", observe)
+    monkeypatch.setattr(cli, "_warn_dropped_and_suspect",
+                        lambda d, s: warnings.append((tuple(d.items()), tuple(s.items()))))
+    cli.main(shared + ["--jobs", str(job_file)])
+    assert reads == ([str(pheno)] if fallback else [str(pheno), str(covar)])
+    job_warnings = sorted(warnings)
+    warnings.clear()
+    for j, job in enumerate(jobs):
+        out = tmp_path / f"separate{j}"
+        cli.main(shared + job + ["--out", str(out)])
+        _assert_jobs_products_equal(tmp_path / f"job{j}", out)
+    assert len(job_warnings) == len(jobs) and job_warnings == sorted(warnings)
 
 
 def test_jobs_failure_before_sample_registration_exits(data, tmp_path):

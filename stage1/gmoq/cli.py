@@ -715,9 +715,9 @@ def _input_float(s):
     return np.nan if s == "NA" else float(s)
 
 
-def _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_cols):
+def _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_cols, read_table):
     """CLI fast path without LOCO. Retain phenotype order and drop reason priority."""
-    ids, y, names = _read_numeric_table(pheno_file, pheno_cols)
+    ids, y, names = read_table(pheno_file, pheno_cols)
     keep = np.ones(len(ids), dtype=bool)
     if keep_file:
         wanted = read_keep_ids(keep_file)
@@ -727,7 +727,7 @@ def _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_co
     dropped["with a missing (NA) phenotype"] = int(np.count_nonzero(keep & missing))
     keep &= ~missing
     if covar_file:
-        fids, x, covar_cols = _read_numeric_table(covar_file, covar_cols, covariates=True)
+        fids, x, covar_cols = read_table(covar_file, covar_cols, covariates=True)
         # A repeated covariate FID has last-row semantics in the original loader.
         # Preserve them even if the two input orders differ.
         if not np.array_equal(fids, ids) or len(set(fids)) != len(fids):
@@ -761,7 +761,8 @@ def _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_co
 
 def load_analysis_inputs(pheno_file: str, pheno_cols: list[str], covar_file: Optional[str],
                          keep_file: Optional[str] = None,
-                         covar_cols: Optional[list[str]] = None, *, fast=False) -> tuple:
+                         covar_cols: Optional[list[str]] = None, *, fast=False,
+                         numeric_reader=None) -> tuple:
     """Load phenotypes/covariates and return aligned raw inputs for analysis.
 
     Returns ``(sample_ids, sample_aliases, y_values, X, covar_cols)`` where
@@ -771,7 +772,8 @@ def load_analysis_inputs(pheno_file: str, pheno_cols: list[str], covar_file: Opt
     """
     if fast:
         try:
-            return _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_cols)
+            return _load_numeric_inputs(pheno_file, pheno_cols, covar_file, keep_file, covar_cols,
+                                        numeric_reader or _read_numeric_table)
         except (ValueError, TypeError, IndexError):
             log_mem("Non-standard table, using the general input reader")
     keep_set = None
@@ -1137,30 +1139,38 @@ def get_variants_bgen(bgen_path: str, sample_path: Optional[str],
         return FilteredBgenIterator(bfile, excluded_rsids), bfile.samples, bfile
 
 
-def match_samples(bgen_samples: list, sample_ids: list, kind="BGEN"):
-    """Match phenotype samples to BGEN samples and return indices."""
-    if (isinstance(bgen_samples, list) and isinstance(sample_ids, list)
-            and bgen_samples == sample_ids and len(set(sample_ids)) == len(sample_ids)):
-        return np.ones(len(sample_ids), dtype=bool), np.arange(len(sample_ids), dtype=np.int64)
-    duplicated_bgen = [sample for sample, count in Counter(bgen_samples).items() if count > 1]
-    if duplicated_bgen:
-        preview = ", ".join(map(str, duplicated_bgen[:5]))
+def _index_genotype_samples(samples, kind):
+    """Build once per genotype input, including all rows outside any keep lists."""
+    index = {s: i for i, s in enumerate(samples)}
+    if len(index) != len(samples):
+        duplicates = [s for s, count in Counter(samples).items() if count > 1]
+        preview = ", ".join(map(str, duplicates[:5]))
         raise ValueError(
-            f"{kind} sample IDs are not unique ({len(duplicated_bgen)} duplicates; "
+            f"{kind} sample IDs are not unique ({len(duplicates)} duplicates; "
             f"examples: {preview}). Refusing ambiguous sample matching."
         )
-    duplicated_pheno = [sample for sample, count in Counter(sample_ids).items() if count > 1]
-    if duplicated_pheno:
-        preview = ", ".join(map(str, duplicated_pheno[:5]))
+    return index
+
+
+def match_samples(bgen_samples: list, sample_ids: list, kind="BGEN", *, sample_index=None):
+    """Match in phenotype order. Jobs may supply a validated genotype index."""
+    if (isinstance(bgen_samples, list) and isinstance(sample_ids, list)
+            and bgen_samples == sample_ids
+            and (sample_index is not None or len(set(sample_ids)) == len(sample_ids))):
+        return np.ones(len(sample_ids), dtype=bool), np.arange(len(sample_ids), dtype=np.int64)
+    if sample_index is None:
+        sample_index = _index_genotype_samples(bgen_samples, kind)
+    if len(set(sample_ids)) != len(sample_ids):
+        duplicates = [s for s, count in Counter(sample_ids).items() if count > 1]
+        preview = ", ".join(map(str, duplicates[:5]))
         raise ValueError(
-            f"Phenotype sample IDs are not unique ({len(duplicated_pheno)} duplicates; "
+            f"Phenotype sample IDs are not unique ({len(duplicates)} duplicates; "
             f"examples: {preview}). Refusing to analyse a sample more than once."
         )
-    sample_to_idx = {s: i for i, s in enumerate(bgen_samples)}
-    matched_indices = [sample_to_idx.get(fid) for fid in sample_ids]
-    valid_mask = np.array([idx is not None for idx in matched_indices])
-    bgen_indices = np.array([idx for idx in matched_indices if idx is not None])
-    return valid_mask, bgen_indices
+    indices = np.fromiter((sample_index.get(fid, -1) for fid in sample_ids),
+                          dtype=np.int64, count=len(sample_ids))
+    valid_mask = indices >= 0
+    return valid_mask, indices[valid_mask]
 
 
 class _NeedMoreRecordBytes(Exception):
@@ -2328,11 +2338,13 @@ def _strip_jobs_option(argv: list) -> list:
 
 class _JobGenotypes(NamedTuple):
     samples: list
-    batches_for: Callable[[np.ndarray], Iterator]
+    sample_index: dict
+    read_table: Callable
+    batches_for: Callable[[np.ndarray, bool], Iterator]
 
 
 def run_jobs(argv: list, args) -> None:
-    """``--jobs``: decode the BGEN once and feed every batch to several analyses.
+    """``--jobs``: decode the BGEN or PGEN once and feed every batch to several analyses.
 
     Each line of ``args.jobs`` is one analysis's own options; the command-line
     options are shared.  One reader decodes the union of matched samples into
@@ -2378,6 +2390,7 @@ def run_jobs(argv: list, args) -> None:
     log_mem(f"--jobs: {J} analyses share one {kind} pass "
             f"({per_job_threads} kernel thread(s) each)")
 
+    sample_index = _index_genotype_samples(bgen_samples, kind)
     R = 3
     refs = [0] * R
     cond = threading.Condition()
@@ -2402,10 +2415,10 @@ def run_jobs(argv: list, args) -> None:
                 cond.notify_all()
         return release
 
-    def source(j, indices):
+    def source(j, indices, accepts_raw_pgen):
         # Each job reaches this point after all phenotype, covariate, LOCO and
-        # BGEN matching. Its order is the order used to build its RIF and basis.
-        matched[j].set_result(indices)
+        # sample matching. Its order is the order used to build its RIF and basis.
+        matched[j].set_result((indices, accepts_raw_pgen))
         for batch in iter(queues[j].get, None):
             if abort.is_set():
                 raise CancelledError
@@ -2413,10 +2426,37 @@ def run_jobs(argv: list, args) -> None:
         if abort.is_set():
             raise CancelledError
 
+    # Share only immutable, unfiltered input columns. Each analysis still
+    # applies its own keep list, alignment, missing-value rules and warnings.
+    table_reads = {}
+    table_lock = threading.Lock()
+
+    def read_table(path, names, *, covariates=False):
+        key = (path, None if names is None else tuple(names), covariates)
+        request = Future()
+        with table_lock:
+            pending = table_reads.setdefault(key, request)
+        # One owner per selection. Do not hold the lock during unrelated I/O.
+        if pending is request:
+            try:
+                ids, values, columns = _read_numeric_table(path, names, covariates=covariates)
+                ids.flags.writeable = values.flags.writeable = False
+                request.set_result((ids, values, tuple(columns)))
+            except (ValueError, TypeError, IndexError):
+                # Avoid retaining parse tracebacks or sharing them across jobs.
+                request.set_result(None)
+            except BaseException as exc:
+                request.set_exception(exc)
+        table = pending.result()
+        if table is None:
+            raise ValueError("non-standard numeric table")
+        return table
+
     def run_one(j, line):
         job_argv = shared + shlex.split(line) + ['--threads', str(per_job_threads)]
         try:
-            main(job_argv, geno_source=_JobGenotypes(bgen_samples, functools.partial(source, j)))
+            geno = _JobGenotypes(bgen_samples, sample_index, read_table, functools.partial(source, j))
+            main(job_argv, geno_source=geno)
         except CancelledError:
             pass  # The failing job or reader reports the cause.
         except BaseException as exc:
@@ -2435,15 +2475,29 @@ def run_jobs(argv: list, args) -> None:
 
     skipped = _SkipCount()
     try:
-        rows_by_job = [future.result() for future in matched]
+        requests = [future.result() for future in matched]
         if abort.is_set():
             raise CancelledError
+        rows_by_job, accepts_raw_pgen = zip(*requests)
+        # Even one exact or jackknife job needs NaNs throughout the shared
+        # buffer. Use each job's resolved kernel, including per-line overrides.
+        pgen_raw = bool(args.pfile and all(accepts_raw_pgen))
         used = np.zeros(n_file, dtype=bool)
         for rows in rows_by_job:
             used[rows] = True
+        # Every worker has finished matching. Free input tables before allocating the ring.
+        table_reads.clear()
+        sample_index.clear()
         union = np.flatnonzero(used)
-        rowmaps = [None if np.array_equal(rows, union) else np.searchsorted(union, rows)
-                   for rows in rows_by_job]
+        # A full union already uses file coordinates, even for reordered subsets.
+        rowmaps = []
+        for rows in rows_by_job:
+            if np.array_equal(rows, union):
+                rowmaps.append(None)
+            elif len(union) == n_file:
+                rowmaps.append(rows)
+            else:
+                rowmaps.append(np.searchsorted(union, rows))
         log_mem(f"--jobs: decoding {len(union)} of {n_file} {kind} sample rows")
         if args.batch_size is None:
             from .pgen import default_width
@@ -2452,7 +2506,7 @@ def run_jobs(argv: list, args) -> None:
                 for _ in range(R)]
         if args.pfile:
             batches = source_pgen.batches(union, skipped, args.batch_size, get_buffer,
-                                          normalize_chr_label)
+                                          normalize_chr_label, raw_dosages=pgen_raw)
         else:
             batches = _decode_batches_native(
                 variants if isinstance(variants, FullBgenIndex) else variants.records,
@@ -2465,7 +2519,7 @@ def run_jobs(argv: list, args) -> None:
                 refs[slot] = J
             release = make_release(slot)
             for q, rowmap in zip(queues, rowmaps):
-                q.put((batch_info, chrom, ring[slot], k, rowmap, release))
+                q.put((batch_info, chrom, ring[slot], k, rowmap, pgen_raw, release))
             next_slot[0] = (slot + 1) % R
     except CancelledError:
         pass  # Report the failed job after all workers have joined.
@@ -2596,6 +2650,7 @@ def _main(argv, geno_source, run_files):
     parser.set_defaults(exact_kernel=False)
     parser.add_argument('--fast-inputs', action='store_true',
                         help='Use NumPy for selected phenotype and covariate columns. '
+                             'With --jobs, share identical column selections across keep lists. '
                              'LOCO and non-standard inputs use the general reader.')
     parser.add_argument('--panel-width', dest='panel_width', type=int, default=0,
                         help='SNPs carried through one sweep of the fast kernel. 0 (default) '
@@ -2814,7 +2869,8 @@ def _main(argv, geno_source, run_files):
         log_mem(f"Loading {len(pheno_cols)} phenotypes in one pass...")
     sample_ids, sample_aliases, y_values_raw, X_full, covar_cols_used = load_analysis_inputs(
         args.pheno, pheno_cols, args.covar, keep_file=args.keep, covar_cols=covar_cols,
-        fast=args.fast_inputs and not args.loco_preds
+        fast=args.fast_inputs and not args.loco_preds,
+        numeric_reader=geno_source.read_table if geno_source is not None else None
     )
     y_values_full = {col: np.asarray(values, dtype=np.float64) for col, values in y_values_raw.items()}
     loco_predictions = None
@@ -2917,7 +2973,9 @@ def _main(argv, geno_source, run_files):
 
     # Match samples
     kind = "PGEN" if args.pfile else "BGEN"
-    valid_mask, bgen_indices = match_samples(bgen_samples, sample_ids, kind)
+    valid_mask, bgen_indices = match_samples(
+        bgen_samples, sample_ids, kind,
+        sample_index=geno_source.sample_index if geno_source is not None else None)
     N_matched = len(bgen_indices)
 
     log_mem(f"Matched {N_matched}/{N} samples to {kind}")
@@ -3149,8 +3207,11 @@ def _main(argv, geno_source, run_files):
         
         idx_in_batch = 0
 
+        accepts_raw_pgen = bool(args.pfile and use_pooled_bin
+                                and hasattr(_core.cpp_ext, "stage1_pooled_bin_pgen"))
         if geno_source is not None:
-            for batch_info, variant_chr, G_all, k, rowmap, release in geno_source.batches_for(bgen_indices):
+            batches = geno_source.batches_for(bgen_indices, accepts_raw_pgen)
+            for batch_info, variant_chr, G_all, k, rowmap, pgen_raw, release in batches:
                 try:
                     if loco_predictions is not None and variant_chr != active_chr:
                         _switch_chromosome(variant_chr)
@@ -3160,7 +3221,7 @@ def _main(argv, geno_source, run_files):
                         args, use_multi, f_tsv_list, f_cov_list, f_cov_ids_list,
                         f_cov_scale_list, all_betas_list, n_cov_elements, T,
                         sigma0_sd_list, kernel_state, pooled_plan_list,
-                        rowmap=rowmap,
+                        rowmap=rowmap, pgen_raw=pgen_raw,
                     )
                 finally:
                     release()
@@ -3172,8 +3233,7 @@ def _main(argv, geno_source, run_files):
         elif args.pfile or use_native_bgen:
             # Whole batches decode directly into the pipeline buffer.
             rowmap = None
-            pgen_raw = bool(args.pfile and use_pooled_bin
-                            and hasattr(_core.cpp_ext, "stage1_pooled_bin_pgen"))
+            pgen_raw = accepts_raw_pgen
             if args.pfile:
                 rows = bgen_indices
                 if np.any(rows[1:] < rows[:-1]):
