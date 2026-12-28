@@ -889,3 +889,34 @@ def test_nuisance_density_matches_kernel_formula(method):
             k *= 1.5 - 0.5 * u ** 2
         expected.append(np.mean(k) / (h * np.sqrt(2 * np.pi)))
     np.testing.assert_array_equal(density, expected)
+
+
+def test_many_traits_respect_common_rows_per_job(data, tmp_path):
+    """A grouped fit uses the intersection within that job only."""
+    import json
+    import shlex
+
+    table = tmp_path / "traits"
+    with table.open("w") as f:
+        print("FID IID a b c", file=f)
+        for i, y in enumerate(data["y"]):
+            sid = f"S{i:04d}"
+            print(sid, sid, y if i >= 5 else "NA", y**2 if i < N-7 else "NA", -y, file=f)
+    keep = tmp_path / "common"
+    keep.write_text("".join(f"S{i:04d}\n" for i in range(5, N-7)))
+    base = ["--bgen", str(data["bgen"]), "--snps", str(_snps_file(tmp_path)),
+            "--pheno", str(table), "--covar", str(data["covar"]),
+            "--taus", TAU_ARG, "--threads", "2", "--blocks", "20", "--seed", "1",
+            "--cov-mode", "pooled-only", "--fast-inputs", "--batch-size", "4"]
+    jobs = tmp_path / "jobs"
+    jobs.write_text("\n".join(shlex.join(["--pheno-cols", cols, "--out", str(tmp_path / tag)])
+                              for cols, tag in (("a,b", "pair"), ("c", "single"))) + "\n")
+    cli.main(base + ["--jobs", str(jobs)])
+    for col in ("a", "b", "c"):
+        name = "single" if col == "c" else "pair." + col
+        out = tmp_path / "independent" / name
+        extra = [] if col == "c" else ["--keep", str(keep)]
+        cli.main(base + ["--pheno-col", col, "--out", str(out), *extra])
+        _assert_jobs_products_equal(tmp_path / name, out)
+        meta = json.loads((tmp_path / (name + ".sigma0.meta.json")).read_text())
+        assert meta["n_samples"] == (N if col == "c" else N-12)

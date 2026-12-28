@@ -58,6 +58,28 @@ genotype file. Read it.
 
 ### Several phenotypes in one pass
 
+For continuous traits measured on the **same participants** with the same
+covariates, group columns in a single analysis.
+
+```bash
+gmoq-stage1 --pfile data/chr22 --pheno pheno.txt --pheno-cols height,weight \
+  --covar covar.txt --cov-mode pooled-only --threads 2 --out results/chr22
+```
+
+The binned pooled kernel computes the genotype mean, filters, residual
+sum of squares and covariate projection once per variant. Each trait keeps
+its own quantile cutpoints, densities, bin sums and covariance. The two
+output prefixes in this example are `results/chr22.height` and
+`results/chr22.weight`.
+
+**All requested columns must be observed on a row for that row to enter
+the fit.** Check the matched sample count. Even two traits with the same
+number of observations can have different participants. To retain each
+trait's eligible sample, use separate jobs for different missingness
+patterns, grouping compatible columns with `--pheno-cols` within a job.
+Large groups still need memory for each phenotype and output buffers.
+Try a small group first and measure memory and throughput on your system.
+
 Each phenotype can have its own sample list, covariates and LOCO file. Put one analysis per
 line in a text file, with the options that differ, and give the shared options once:
 

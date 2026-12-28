@@ -2140,7 +2140,12 @@ def _process_batch(G_view, RIF_resid_list, Q, block_ids, batch_info, args, use_m
         # No block_ids, no n_blocks, no (n_blocks, panel, 1+T) accumulator: the
         # kernel returns the two things the pooled analysis needs.
         t_compute = time.perf_counter()
-        if pooled_plan_list is not None:
+        if (pooled_plan_list is not None and len(pooled_plan_list) > 1
+                and hasattr(_core.cpp_ext, "stage1_pooled_bin_many")):
+            pooled_list = _core._compute_pooled_many(
+                G_view, pooled_plan_list, args.threads, rowmap, pgen_raw
+            )
+        elif pooled_plan_list is not None:
             pooled_list = [
                 compute_pooled_binned(G_view, plan, n_threads=args.threads, rowmap=rowmap,
                                       pgen_raw=pgen_raw)
@@ -2345,7 +2350,9 @@ def compute_chr_pooled_plans(pheno_cols: list[str], y_values_full: dict[str, np.
         y = np.asarray(y_values_chr[col], dtype=np.float64)
         q_tau, fhat = compute_rif_nuisance(y, taus, density_method=density_method)
         plan = make_pooled_bin_plan(
-            y, taus, Q_chr, q_tau=q_tau, fhat=fhat, n_threads=n_threads
+            y, taus, Q_chr, q_tau=q_tau, fhat=fhat, n_threads=n_threads,
+            share=(plan_list[0] if plan_list and hasattr(_core.cpp_ext, "stage1_pooled_bin_many")
+                   else None),
         )
         log_mem(f"Pooled bin plan for {col}: {time.perf_counter() - t_plan:.2f}s")
         plan_list.append(plan)

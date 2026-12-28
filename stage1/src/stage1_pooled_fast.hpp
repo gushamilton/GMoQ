@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -164,7 +165,8 @@ struct PooledBinPlan {
     std::vector<double> QtI_sorted;        // (K, T) Q^T I in sorted-tau order
     std::vector<double> QtR_sorted;        // (K, T) Q^T RIF in sorted-tau order
     std::vector<double> e_dot_R_sorted;    // (T,) e^T RIF in sorted-tau order
-    std::vector<double> Q_pad;             // (N, Kpad) row-major (empty if K == 1 && has_intercept)
+    // Only share a projection after checking the complete basis, including row order.
+    std::shared_ptr<const std::vector<double>> Q_pad;
     std::vector<double> sigma0_mat;        // (T, T) row-major in original tau order
 
     PooledBinPlan(
@@ -173,7 +175,8 @@ struct PooledBinPlan {
         py::array_t<double, py::array::c_style | py::array::forcecast> q_tau_arr,
         py::array_t<double, py::array::c_style | py::array::forcecast> fhat_arr,
         py::array_t<double, py::array::c_style | py::array::forcecast> Q_arr,
-        int n_threads = 1
+        int n_threads = 1,
+        const PooledBinPlan* share = nullptr
     ) {
         auto y_buf = y_arr.request();
         auto taus_buf = taus_arr.request();
@@ -340,12 +343,23 @@ struct PooledBinPlan {
         // 4. Store padded Q only when covariate projection is actually needed.
         if (K > 1 || !has_intercept) {
             Kpad = ((K + CBLK - 1) / CBLK) * CBLK;
-            Q_pad.assign(N * Kpad, 0.0);
-            #pragma omp parallel for schedule(static)
-            for (int64_t i = 0; i < static_cast<int64_t>(N); i++) {
-                std::memcpy(&Q_pad[static_cast<size_t>(i) * Kpad],
-                            Q_ptr + static_cast<size_t>(i) * K,
-                            K * sizeof(double));
+            if (share) {
+                if (share->N != N || share->K != K || !share->Q_pad)
+                    throw std::runtime_error("Incompatible pooled covariate basis.");
+                for (size_t i = 0; i < N; ++i) {
+                    if (std::memcmp(share->Q_pad->data() + i * Kpad, Q_ptr + i * K,
+                                    K * sizeof(double)) != 0)
+                        throw std::runtime_error("Pooled plans require identical covariates in sample order.");
+                }
+                Q_pad = share->Q_pad;
+            } else {
+                auto padded = std::make_shared<std::vector<double>>(N * Kpad, 0.0);
+                #pragma omp parallel for schedule(static)
+                for (int64_t i = 0; i < static_cast<int64_t>(N); i++) {
+                    std::memcpy(padded->data() + static_cast<size_t>(i) * Kpad,
+                                Q_ptr + static_cast<size_t>(i) * K, K * sizeof(double));
+                }
+                Q_pad = std::move(padded);
             }
         } else {
             Kpad = 0;
@@ -372,10 +386,11 @@ inline bool observed(double value) {
 // Four independent variants per vector. Each lane sees every sample in the
 // original order, including its own first observed dosage as variance shift.
 // Keep the multiply and add separate, as in the default scalar build.
-template <bool Pgen, bool Mapped>
+template <bool Pgen, bool Mapped, bool Multi>
 __attribute__((target("avx2")))
 static void bin_four(const double* col, size_t stride, const int64_t* rowmap,
-                     const uint16_t* bins, size_t n, const double* shift,
+                     const uint16_t* const* bins, size_t traits, size_t width,
+                     size_t n, const double* shift,
                      double* sums, uint32_t* missing, double* ds, double* ds2) {
     const double* c1 = col + stride;
     const double* c2 = c1 + stride;
@@ -390,13 +405,19 @@ static void bin_four(const double* col, size_t stride, const int64_t* rowmap,
             : _mm256_cmp_pd(_mm256_andnot_pd(_mm256_set1_pd(-0.0), x),
                             _mm256_set1_pd(std::numeric_limits<double>::infinity()), _CMP_LT_OQ);
         const __m256d v = _mm256_and_pd(mask, _mm256_sub_pd(x, g0));
-        const size_t b = 4 * static_cast<size_t>(bins[k]);
         sum = _mm256_add_pd(sum, v);
         sum2 = _mm256_add_pd(sum2, _mm256_mul_pd(v, v));
-        _mm256_storeu_pd(sums + b, _mm256_add_pd(_mm256_loadu_pd(sums + b), v));
         const int valid = _mm256_movemask_pd(mask);
+        const size_t count = Multi ? traits : 1;
+        for (size_t h = 0; h < count; ++h) {
+            const size_t b = 4 * (h * width + bins[h][k]);
+            _mm256_storeu_pd(sums + b, _mm256_add_pd(_mm256_loadu_pd(sums + b), v));
+        }
         if (valid != 15) {
-            for (size_t p = 0; p < 4; ++p) missing[b + p] += 1 - ((valid >> p) & 1);
+            for (size_t h = 0; h < count; ++h) {
+                const size_t b = 4 * (h * width + bins[h][k]);
+                for (size_t p = 0; p < 4; ++p) missing[b + p] += 1 - ((valid >> p) & 1);
+            }
         }
     }
     _mm256_storeu_pd(ds, sum);
@@ -404,15 +425,22 @@ static void bin_four(const double* col, size_t stride, const int64_t* rowmap,
 }
 #endif
 
-template <bool Pgen>
-inline py::tuple pooled_bin_fast(
-    py::array_t<double, py::array::f_style | py::array::forcecast> G_arr,
-    const PooledBinPlan& plan,
+using DosageArray = py::array_t<double, py::array::f_style | py::array::forcecast>;
+
+// All plans in a group see the same genotype rows in the same order. Each
+// trait has its own bins and nuisance estimates. Keep one-trait loops static.
+template <bool Pgen, bool Multi>
+inline py::list pooled_bin_group(
+    const DosageArray& G_arr,
+    const std::vector<const PooledBinPlan*>& plans,
     double min_mac,
     double min_var,
     int n_threads,
     py::object rowmap_obj
 ) {
+    if (plans.empty()) throw std::runtime_error("Expected a pooled plan.");
+    const PooledBinPlan& plan = *plans.front();
+    const size_t traits = Multi ? plans.size() : 1;
     auto G_buf = G_arr.request();
     if (G_buf.ndim != 2) throw std::runtime_error("G must be 2-D.");
     const size_t N_src = static_cast<size_t>(G_buf.shape[0]);
@@ -437,24 +465,30 @@ inline py::tuple pooled_bin_fast(
     const size_t T = plan.T;
     const size_t K = plan.K;
 
-    py::array_t<double, py::array::f_style> betas_arr({M, T});
-    py::array_t<double> d_resid_arr(std::vector<size_t>{M});
-    double* betas_ptr = static_cast<double*>(betas_arr.request().ptr);
-    double* d_ptr = static_cast<double*>(d_resid_arr.request().ptr);
-
+    const size_t width = T + 1;
+    const size_t cells = traits * width;
     const double nan_val = std::numeric_limits<double>::quiet_NaN();
-    std::fill(betas_ptr, betas_ptr + M * T, nan_val);
+    py::array_t<double> d_resid_arr(std::vector<size_t>{M});
+    double* d_ptr = d_resid_arr.mutable_data();
     std::fill(d_ptr, d_ptr + M, nan_val);
-    if (M == 0) return py::make_tuple(betas_arr, d_resid_arr);
+    py::list results;
+    std::vector<double*> betas(traits);
+    std::vector<const uint16_t*> bins(traits);
+    for (size_t h = 0; h < traits; ++h) {
+        const auto& cur = *plans[h];
+        if (cur.N != N || cur.T != T || cur.K != K || cur.Q_pad != plan.Q_pad ||
+            cur.has_intercept != plan.has_intercept)
+            throw std::runtime_error("Pooled plans must share a basis and dimensions.");
+        bins[h] = cur.bin.data();
+        py::array_t<double, py::array::f_style> beta({M, T});
+        betas[h] = beta.mutable_data();
+        std::fill(betas[h], betas[h] + M * T, nan_val);
+        results.append(py::make_tuple(beta, d_resid_arr));
+    }
+    if (M == 0) return results;
 
     const double* __restrict__ G_ptr = static_cast<const double*>(G_buf.ptr);
-    const uint16_t* __restrict__ bin_ptr = plan.bin.data();
-    const double* __restrict__ bin_cnt = plan.bin_cnt.data();
-    const size_t* __restrict__ tau_ord = plan.tau_ord.data();
-    const double* __restrict__ inv_f = plan.inv_f_sorted.data();
-    const double* __restrict__ QtR = plan.QtR_sorted.data();
     const double* __restrict__ w = plan.w.data();
-    const double* __restrict__ e_dot_R = plan.e_dot_R_sorted.data();
     const bool has_intercept = plan.has_intercept;
     const bool need_q = (K > 1 || !has_intercept);
     const bool avx2 = use_avx2();
@@ -472,7 +506,7 @@ inline py::tuple pooled_bin_fast(
     std::vector<double> gmean_all(M, 0.0);
     std::vector<double> gc2_all(M, 0.0);
     // gc_dot_I_all stored in sorted-tau order only when Pass 2 is needed.
-    std::vector<double> gc_dot_I_all(need_q ? (M * T) : 0, 0.0);
+    std::vector<double> gc_dot_I_all(need_q ? (M * traits * T) : 0, 0.0);
 
     // For permuted samples, interleaving scattered columns hurts locality.
     const bool ordered_subset = rowmap && std::is_sorted(rowmap, rowmap + N);
@@ -491,26 +525,26 @@ inline py::tuple pooled_bin_fast(
         const double gc2 = std::max(0.0, d_sum2 - n_v * d_mean * d_mean);
 
         if (!need_q) {
-            // K == 1 with intercept: Q^T g_c == 0 identically; done in one pass!
             if (!(gc2 >= min_var)) return;
-            const double invD = 1.0 / gc2;
-            double prefix = 0.0;
-            for (size_t st = 0; st < T; st++) {
-                const double cnt_valid = bin_cnt[st] - static_cast<double>(bmiss[st]);
-                prefix += bsum[st] - cnt_valid * d_mean;
-                betas_ptr[jj + M * tau_ord[st]] = (-prefix * inv_f[st]) * invD;
-            }
             d_ptr[jj] = gc2;
         } else {
             keep[jj] = 1;
             gmean_all[jj] = g_mean;
             gc2_all[jj] = gc2;
-            double* __restrict__ out_I = &gc_dot_I_all[jj * T];
+        }
+        const double invD = need_q ? 0.0 : 1.0 / gc2;
+        for (size_t h = 0; h < traits; ++h) {
+            const auto& cur = *plans[h];
             double prefix = 0.0;
             for (size_t st = 0; st < T; st++) {
-                const double cnt_valid = bin_cnt[st] - static_cast<double>(bmiss[st]);
-                prefix += bsum[st] - cnt_valid * d_mean;
-                out_I[st] = prefix;
+                const size_t b = h * width + st;
+                const double cnt_valid = cur.bin_cnt[st] - static_cast<double>(bmiss[b]);
+                prefix += bsum[b] - cnt_valid * d_mean;
+                if (need_q) {
+                    gc_dot_I_all[(jj * traits + h) * T + st] = prefix;
+                } else {
+                    betas[h][jj + M * cur.tau_ord[st]] = (-prefix * cur.inv_f_sorted[st]) * invD;
+                }
             }
         }
     };
@@ -528,13 +562,13 @@ inline py::tuple pooled_bin_fast(
     // and O(N) bin-prefix sums g_c^T I[:, st] for all T quantiles at once.
     #pragma omp parallel
     {
-        std::vector<double> bsum(T + 1);
-        std::vector<uint32_t> bmiss(T + 1);
+        std::vector<double> bsum(cells);
+        std::vector<uint32_t> bmiss(cells);
 
 #ifdef GMOQ_POOLED_HAVE_AVX2
         if (packed) {
-            std::vector<double> sums(4 * (T + 1));
-            std::vector<uint32_t> missing(4 * (T + 1));
+            std::vector<double> sums(4 * cells);
+            std::vector<uint32_t> missing(4 * cells);
             #pragma omp for schedule(static)
             for (int64_t j = 0; j < static_cast<int64_t>(packed); j += 4) {
                 const double* first_col = G_ptr + static_cast<size_t>(j) * N_src;
@@ -552,19 +586,22 @@ inline py::tuple pooled_bin_fast(
                 std::fill(sums.begin(), sums.end(), 0.0);
                 std::fill(missing.begin(), missing.end(), 0u);
                 if (rowmap) {
-                    bin_four<Pgen, true>(first_col, N_src, rowmap, bin_ptr, N, shift,
+                    bin_four<Pgen, true, Multi>(first_col, N_src, rowmap, bins.data(),
+                                         traits, width, N, shift,
                                          sums.data(), missing.data(), ds, ds2);
                 } else {
-                    bin_four<Pgen, false>(first_col, N_src, nullptr, bin_ptr, N, shift,
+                    bin_four<Pgen, false, Multi>(first_col, N_src, nullptr, bins.data(),
+                                         traits, width, N, shift,
                                           sums.data(), missing.data(), ds, ds2);
                 }
                 for (size_t p = 0; p < 4; ++p) {
                     size_t n_valid = N;
-                    for (size_t b = 0; b <= T; ++b) {
+                    for (size_t b = 0; b < cells; ++b) {
                         bsum[b] = sums[4 * b + p];
                         bmiss[b] = missing[4 * b + p];
-                        n_valid -= bmiss[b];
                     }
+                    // All traits share the genotype missing mask.
+                    for (size_t b = 0; b < width; ++b) n_valid -= bmiss[b];
                     finish(static_cast<size_t>(j) + p, shift[p], n_valid, ds[p], ds2[p],
                            bsum.data(), bmiss.data());
                 }
@@ -588,21 +625,23 @@ inline py::tuple pooled_bin_fast(
 
             std::fill(bsum.begin(), bsum.end(), 0.0);
             std::fill(bmiss.begin(), bmiss.end(), 0u);
-            for (size_t i = 0; i < first; i++) bmiss[bin_ptr[i]]++;
+            const auto miss = [&](size_t i) {
+                for (size_t h = 0; h < traits; ++h) ++bmiss[h * width + bins[h][i]];
+            };
+            for (size_t i = 0; i < first; i++) miss(i);
 
             size_t n_valid = 0;
             double d_sum = 0.0;
             double d_sum2 = 0.0;
             const auto accumulate = [&](size_t i, double v) {
-                const size_t b = static_cast<size_t>(bin_ptr[i]);
                 if (observed<Pgen>(v)) {
                     const double dv = v - g0;
                     d_sum += dv;
                     d_sum2 += dv * dv;
-                    bsum[b] += dv;
+                    for (size_t h = 0; h < traits; ++h) bsum[h * width + bins[h][i]] += dv;
                     n_valid++;
                 } else {
-                    bmiss[b]++;
+                    miss(i);
                 }
             };
             if (rowmap == nullptr) {
@@ -622,7 +661,7 @@ inline py::tuple pooled_bin_fast(
         const size_t n_kept = kept.size();
         const size_t n_panels = (n_kept + PBLK - 1) / PBLK;
         const size_t Kpad = plan.Kpad;
-        const double* __restrict__ Q_pad = plan.Q_pad.data();
+        const double* __restrict__ Q_pad = plan.Q_pad->data();
 
         // Pass 2: compute QtGc = Q^T G_c in L2-resident row tiles, parallel over 8-SNP panels.
         #pragma omp parallel
@@ -707,17 +746,17 @@ inline py::tuple pooled_bin_fast(
                     if (!(D >= min_var)) continue;
 
                     const double invD = 1.0 / D;
-                    const double* __restrict__ gcI = &gc_dot_I_all[jj * T];
-                    const double gm = gm_p[p];
-                    for (size_t st = 0; st < T; st++) {
-                        double num = -gcI[st] * inv_f[st];
-                        for (size_t k = 0; k < K; k++) {
-                            num -= accm[k * PBLK + p] * QtR[k * T + st];
+                    for (size_t h = 0; h < traits; ++h) {
+                        const auto& cur = *plans[h];
+                        const double* gcI = &gc_dot_I_all[(jj * traits + h) * T];
+                        for (size_t st = 0; st < T; st++) {
+                            double num = -gcI[st] * cur.inv_f_sorted[st];
+                            for (size_t k = 0; k < K; k++) {
+                                num -= accm[k * PBLK + p] * cur.QtR_sorted[k * T + st];
+                            }
+                            if (!has_intercept) num += gm_p[p] * cur.e_dot_R_sorted[st];
+                            betas[h][jj + M * cur.tau_ord[st]] = num * invD;
                         }
-                        if (!has_intercept) {
-                            num += gm * e_dot_R[st];
-                        }
-                        betas_ptr[jj + M * tau_ord[st]] = num * invD;
                     }
                     d_ptr[jj] = D;
                 }
@@ -727,7 +766,24 @@ inline py::tuple pooled_bin_fast(
 
     }  // gil_release
 
-    return py::make_tuple(betas_arr, d_resid_arr);
+    return results;
+}
+
+template <bool Pgen>
+inline py::tuple pooled_bin_fast(DosageArray G, const PooledBinPlan& plan,
+                                 double min_mac, double min_var, int n_threads,
+                                 py::object rowmap) {
+    py::list out = pooled_bin_group<Pgen, false>(G, {&plan}, min_mac, min_var, n_threads, rowmap);
+    return out[0].cast<py::tuple>();
+}
+
+inline py::list pooled_bin_many(DosageArray G, py::tuple owners, double min_mac,
+                                double min_var, int n_threads, py::object rowmap, bool raw) {
+    // Keep an immutable tuple alive while worker threads use the raw pointers.
+    std::vector<const PooledBinPlan*> plans;
+    for (auto item : owners) plans.push_back(&item.cast<const PooledBinPlan&>());
+    return raw ? pooled_bin_group<true, true>(G, plans, min_mac, min_var, n_threads, rowmap)
+               : pooled_bin_group<false, true>(G, plans, min_mac, min_var, n_threads, rowmap);
 }
 
 // ---------------------------------------------------------------------------

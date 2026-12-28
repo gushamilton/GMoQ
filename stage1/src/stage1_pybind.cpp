@@ -1627,15 +1627,20 @@ PYBIND11_MODULE(_stage1_cpp, m) {
                       py::array_t<double, py::array::c_style | py::array::forcecast>,
                       py::array_t<double, py::array::c_style | py::array::forcecast>,
                       py::array_t<double, py::array::c_style | py::array::forcecast>,
-                      int>(),
+                      int, const gmoq_pooled::PooledBinPlan*>(),
              py::arg("y"), py::arg("taus"), py::arg("q_tau"), py::arg("fhat"),
-             py::arg("Q"), py::arg("n_threads") = 1)
+             py::arg("Q"), py::arg("n_threads") = 1, py::arg("share") = nullptr)
         .def("sigma0", &gmoq_pooled::PooledBinPlan::sigma0,
              "Exact pooled covariance Sigma_0 = (1/N) (M RIF)^T (M RIF).")
         .def_readonly("N", &gmoq_pooled::PooledBinPlan::N)
         .def_readonly("T", &gmoq_pooled::PooledBinPlan::T)
         .def_readonly("K", &gmoq_pooled::PooledBinPlan::K)
         .def_readonly("has_intercept", &gmoq_pooled::PooledBinPlan::has_intercept);
+
+    m.def("stage1_pooled_bin_many", &gmoq_pooled::pooled_bin_many,
+          "Internal multi-trait pooled scan. The denominator is shared across traits.",
+          py::arg("G"), py::arg("plans"), py::arg("min_mac"), py::arg("min_var"),
+          py::arg("n_threads"), py::arg("rowmap"), py::arg("pgen_raw"));
 
     m.def("stage1_pooled_bin_fast", &gmoq_pooled::pooled_bin_fast<false>,
           "O(N) bin-prefix pooled Stage 1 kernel using a prebuilt PooledBinPlan",
