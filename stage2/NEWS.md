@@ -1,3 +1,9 @@
+# gmoq 0.9.0.9004
+
+* Stage 1 shares the covariate basis and genotype projection across compatible
+  traits in the binned pooled kernel. Each trait retains its own bin sums and
+  covariance. The complete-case sample rule for `--pheno-cols` is unchanged.
+
 # gmoq 0.9.0.9003
 
 * Stage 1 processes four variants together in the first pooled scan on CPUs

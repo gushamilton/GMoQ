@@ -573,7 +573,7 @@ def make_pooled_bin_plan(Y: np.ndarray, taus: np.ndarray, Q: np.ndarray,
                          fhat: Optional[np.ndarray] = None,
                          density_floor: float = 1e-8,
                          density_method: str = DENSITY_METHOD_SILVERMAN_GAUSSIAN,
-                         n_threads: int = 1):
+                         n_threads: int = 1, *, share=None):
     """Build an O(N) bin-prefix plan for pooled Stage 1 without allocating RIF."""
     check_orthonormal_basis(Q, context="make_pooled_bin_plan")
     require_cpp_extension("Pooled bin-prefix computation")
@@ -591,7 +591,16 @@ def make_pooled_bin_plan(Y: np.ndarray, taus: np.ndarray, Q: np.ndarray,
     q_c = np.ascontiguousarray(q_tau, dtype=np.float64)
     f_c = np.ascontiguousarray(fhat, dtype=np.float64)
     Q_c = np.ascontiguousarray(Q, dtype=np.float64)
-    return cpp_ext.PooledBinPlan(Y_c, taus_c, q_c, f_c, Q_c, int(n_threads))
+    args = (Y_c, taus_c, q_c, f_c, Q_c, int(n_threads))
+    return cpp_ext.PooledBinPlan(*args) if share is None else cpp_ext.PooledBinPlan(*args, share)
+
+
+def _compute_pooled_many(G, plans, n_threads, rowmap, pgen_raw):
+    # One projection per batch for traits sharing a matched sample and basis.
+    return cpp_ext.stage1_pooled_bin_many(
+        np.asfortranarray(G, dtype=np.float64), tuple(plans), 5.0, 1e-8,
+        int(n_threads), rowmap, pgen_raw
+    )
 
 
 def compute_pooled_binned(G: np.ndarray, plan,
