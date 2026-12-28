@@ -844,3 +844,48 @@ def test_native_phased_haplotype_dosage(tmp_path, bits):
     assert len(got) == 1
     np.testing.assert_allclose(got[0][2], hap.sum(axis=1)[idx], rtol=0, atol=5e-16,
                                equal_nan=True)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("rank", [1, 11])
+def test_pooled_four_lane_bins_match_single_variants(raw, rank):
+    """Check lane-specific shifts, missing counts, QC and incomplete groups."""
+    rng = np.random.default_rng(542)
+    g = np.asfortranarray(rng.uniform(0., 2., size=(841, 11)))
+    missing = -9. if raw else np.nan
+    g[rng.random(g.shape) < .02] = missing
+    for p in range(g.shape[1]):
+        g[:p + 1, p] = missing
+    g[:, 1] = missing
+    g[:, 2] = 0.
+    g[99:, 4] = missing
+    if not raw:
+        g[14:33, 5] = np.inf
+        g[33:44, 6] = -np.inf
+    for rows in (None, np.sort(rng.choice(len(g), 420, replace=False))):
+        n = len(g) if rows is None else len(rows)
+        x = rng.normal(size=(n, rank))
+        x[:, 0] = 1.
+        plan = core.make_pooled_bin_plan(rng.normal(size=n), TAUS, np.linalg.qr(x)[0])
+        result = core.compute_pooled_binned(g, plan, rowmap=rows, pgen_raw=raw, n_threads=2)
+        for p in range(g.shape[1]):
+            single = core.compute_pooled_binned(g[:, p:p+1], plan, rowmap=rows, pgen_raw=raw)
+            for batch, ref in zip(result, single):
+                np.testing.assert_array_equal(batch[p:p+1], ref)
+
+
+@pytest.mark.parametrize("method", core.DENSITY_METHODS)
+def test_nuisance_density_matches_kernel_formula(method):
+    y = np.random.default_rng(217).normal(size=4099)[::2]
+    y.flags.writeable = False
+    taus = np.array([.9, .02, .5, .1, .75])
+    q, density = core.compute_rif_nuisance(y, taus, density_method=method)
+    h = 1.06 * np.std(y) * len(y) ** -0.2
+    expected = []
+    for point in q:
+        u = (y - point) / h
+        k = np.exp(-0.5 * u ** 2)
+        if method == core.DENSITY_METHOD_FOURTH_ORDER_GAUSSIAN:
+            k *= 1.5 - 0.5 * u ** 2
+        expected.append(np.mean(k) / (h * np.sqrt(2 * np.pi)))
+    np.testing.assert_array_equal(density, expected)

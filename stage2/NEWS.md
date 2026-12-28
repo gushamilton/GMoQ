@@ -1,3 +1,12 @@
+# gmoq 0.9.0.9003
+
+* Stage 1 processes four variants together in the first pooled scan on CPUs
+  with AVX2 and FMA. Shuffled subsets and short batches use the scalar loop.
+* The numeric reader shares missingness and covariate ID checks across jobs.
+  Stage 1 reuses density buffers and releases redundant matrices before decoding.
+* Fix the optional pooled `--gmoq-store` export and reuse each fit's matched
+  sample count and quantile grid.
+
 # gmoq 0.9.0.9002
 
 * Stage 1 shares genotype sample matching and, with `--fast-inputs`, identical numeric table reads across `--jobs` analyses.

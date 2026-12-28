@@ -163,3 +163,54 @@ def test_raw_dosages_match_nan_kernel(mapped, rank):
     result = core.compute_pooled_binned(raw, plan, rowmap=rows, n_threads=2, pgen_raw=True)
     for a, b in zip(expected, result):
         np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("output", ["gzip", "pcodec"])
+def test_store_uses_matched_grid_per_job(pfile, tmp_path, output):
+    pytest.importorskip("pcodec")
+    if output == "pcodec":
+        pytest.importorskip("zstandard")
+    from gmoq.store import open_store
+
+    pre, _, y = pfile
+    ph = tmp_path / "ph.txt"
+    ids = [line.split()[0] for line in ph.read_text().splitlines()[1:]]
+    with ph.open("a") as f:
+        f.write("unmatched z 10000\n")
+    keep = tmp_path / "keep"
+    keep.write_text("\n".join(ids[:151] + ["unmatched"]) + "\n")
+    out = tmp_path / "sub"
+    jobs = tmp_path / "jobs"
+    jobs.write_text(f"--out {tmp_path}/all\n--keep {keep} --out {out}\n")
+    opts = ["--pfile", str(pre), "--pheno", str(ph), "--pheno-col", "y",
+            "--taus", ".1,.5,.9", "--blocks", "20", "--fast-inputs",
+            "--cov-mode", "pooled-only", "--output-format", output, "--gmoq-store"]
+    cli.main(opts + ["--jobs", str(jobs)])
+    cli.main(opts + ["--keep", str(keep), "--out", str(tmp_path/"alone")])
+    for prefix, values in [("all", y), ("sub", y[:151]), ("alone", y[:151])]:
+        bundle = open_store(tmp_path / (prefix+".gmoq"))
+        assert bundle.n_total == len(values)
+        expected = np.quantile(values, [.1, .5, .9], method="median_unbiased")
+        np.testing.assert_array_equal(bundle.c_grid, expected)
+    single = open_store(tmp_path/"alone.gmoq")
+    shared = open_store(tmp_path/"sub.gmoq")
+    assert shared.manifest == single.manifest
+    for chrom in single.chromosomes():
+        np.testing.assert_array_equal(single.read_chr(chrom), shared.read_chr(chrom))
+
+
+def test_store_requires_one_pooled_covariance(pfile, tmp_path, capsys):
+    pytest.importorskip("pcodec")
+    with pytest.raises(SystemExit):
+        run(pfile, "bad", "--cov-mode", "full", "--gmoq-store")
+    assert "--gmoq-store requires --cov-mode pooled-only" in capsys.readouterr().err
+    ids = [line.split()[0] for line in (tmp_path/"ph.txt").read_text().splitlines()[1:]]
+    loco = tmp_path / "y.loco"
+    rng = np.random.default_rng(17)
+    with loco.open("w") as f:
+        f.write("FID_IID " + " ".join(f"{s}_z" for s in ids) + "\n")
+        for chrom in (1, 2):
+            f.write(str(chrom) + " " + " ".join(map(str, rng.normal(size=len(ids)))) + "\n")
+    with pytest.raises(ValueError, match="one chromosome at a time"):
+        run(pfile, "multi", "--gmoq-store", "--loco-preds", str(loco))
+    assert not (tmp_path/"multi.gmoq").exists()

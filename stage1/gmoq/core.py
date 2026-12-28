@@ -319,11 +319,19 @@ def compute_rif_nuisance(Y: np.ndarray, taus: np.ndarray,
     h = 1.06 * np.std(Y) * N ** (-0.2)
     fhat = np.zeros(T)
     normalizer = np.sqrt(2 * np.pi)
+    # Reuse the same scratch buffers across quantiles. Keep the exact
+    # operation order and a single whole-sample reduction for each density.
+    u = np.empty_like(Y)
+    fourth_order = density_method == DENSITY_METHOD_FOURTH_ORDER_GAUSSIAN
+    kernel = np.empty_like(Y) if fourth_order else u
     for t, q in enumerate(q_tau):
-        u = (Y - q) / h
-        kernel = np.exp(-0.5 * u ** 2)
-        if density_method == DENSITY_METHOD_FOURTH_ORDER_GAUSSIAN:
-            kernel *= 1.5 - 0.5 * u ** 2
+        np.subtract(Y, q, out=u)
+        u /= h
+        np.square(u, out=u)
+        np.multiply(u, -0.5, out=kernel)
+        np.exp(kernel, out=kernel)
+        if fourth_order:
+            kernel *= 1.5 - 0.5 * u
         fhat[t] = np.mean(kernel) / (h * normalizer)
     fhat = np.maximum(fhat, density_floor)
     return q_tau, fhat

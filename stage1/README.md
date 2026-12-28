@@ -102,6 +102,21 @@ jobs and does not enforce a partition. For prediction, keep related
 participants together and fit any training-dependent adjustments within
 each training fold. A full-sample fit includes both halves.
 
+For the fastest pooled scans keep phenotype rows in genotype file order.
+On CPUs with AVX2 and FMA, Stage 1 can calculate bin sums for four variants
+at a time. Each variant keeps its own dosage mean, missing counts and sample
+order. The scalar loop handles other processors, shuffled samples and
+remaining variants. No extra compiler flags are required. The numeric
+reader also shares missing-value and covariate ID checks across jobs.
+The pooled kernel keeps its own copy of the covariate basis, so Stage 1
+can release the original matrix before decoding.
+
+With `--cov-mode pooled-only`, add `--gmoq-store` to produce an optional
+`.gmoq` bundle at 0.01 Z precision. Each bundle uses the fitted cutpoints
+and matched sample count for that job. The bundle holds one covariance
+per trait, so use one chromosome per LOCO invocation. This extra conversion
+holds the score table in memory. Keep the original output for lossless use.
+
 ### Outputs
 
 | file | contents |

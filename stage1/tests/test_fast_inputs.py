@@ -65,3 +65,26 @@ def test_shared_sample_index_preserves_order_and_exclusions():
         cli.match_samples(samples, ["b", "b"], "PGEN", sample_index=index)
     with pytest.raises(ValueError, match="PGEN sample IDs are not unique"):
         cli._index_genotype_samples(samples + ["01"], "PGEN")
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_numeric_selection_owns_its_values(tmp_path, partial):
+    ph, cov, keep = (tmp_path / p for p in ("ph", "cov", "keep"))
+    ph.write_text("FID y z\n01 1 2\n1 3 4\n2 5 6\n")
+    cov.write_text("FID a\n1 11\n2 12\n01 10\n")
+    keep.write_text("01\n1\n")
+    tables = {ph: cli._read_numeric_table(ph, ["z", "y"]),
+              cov: cli._read_numeric_table(cov, None, covariates=True)}
+
+    def reader(path, *args, **kwargs):
+        return tables[path]
+
+    for _ in range(2):
+        ids, _, ys, x, _ = cli.load_analysis_inputs(
+            ph, ["z", "y"], cov, keep if partial else None, fast=True, numeric_reader=reader)
+        n = 2 if partial else 3
+        assert ids == ["01", "1", "2"][:n]
+        np.testing.assert_array_equal(x[:, 1], [10, 11, 12][:n])
+        np.testing.assert_array_equal(ys["z"], [2, 4, 6][:n])
+        np.testing.assert_array_equal(ys["y"], [1, 3, 5][:n])
+        x[0, 1] = ys["y"][0] = 99.
