@@ -5,6 +5,7 @@ G-MoQ Stage 1 CLI
 RIF quantile GWAS with pooled and jackknife covariance estimation.
 
 Usage:
+    gmoq-stage1 --pfile data --pheno pheno.txt --pheno-col bmi --out results/chr22
     gmoq-stage1 --bgen data.bgen --pheno pheno.txt --out results/chr22
     
 Outputs:
@@ -991,13 +992,13 @@ def get_variants_bgen(bgen_path: str, sample_path: Optional[str],
         return FilteredBgenIterator(bfile, excluded_rsids), bfile.samples, bfile
 
 
-def match_samples(bgen_samples: list, sample_ids: list):
+def match_samples(bgen_samples: list, sample_ids: list, kind="BGEN"):
     """Match phenotype samples to BGEN samples and return indices."""
     duplicated_bgen = [sample for sample, count in Counter(bgen_samples).items() if count > 1]
     if duplicated_bgen:
         preview = ", ".join(map(str, duplicated_bgen[:5]))
         raise ValueError(
-            f"BGEN sample IDs are not unique ({len(duplicated_bgen)} duplicates; "
+            f"{kind} sample IDs are not unique ({len(duplicated_bgen)} duplicates; "
             f"examples: {preview}). Refusing ambiguous sample matching."
         )
     duplicated_pheno = [sample for sample, count in Counter(sample_ids).items() if count > 1]
@@ -2186,24 +2187,30 @@ def run_jobs(argv: list, args) -> None:
         raise ValueError(f"--jobs file {args.jobs} lists no jobs")
     for ln in job_lines:
         toks = shlex.split(ln)
-        for opt in ('--bgen', '--sample', '--snps', '--taus', '--batch-size', '--jobs'):
+        for opt in ('--bgen', '--pfile', '--sample', '--snps', '--taus', '--batch-size', '--jobs'):
             if opt in toks or any(t.startswith(opt + '=') for t in toks):
                 raise ValueError(f"{opt} is shared by all jobs; give it on the command line, "
                                  f"not in the jobs file (line: {ln!r})")
     J = len(job_lines)
-    if not args.snps:
-        raise ValueError("--jobs needs --snps (indexed record access)")
-    snp_list = load_snps_list(args.snps)
-    variants, bgen_samples, _handle = get_variants_bgen(
-        args.bgen, args.sample, snp_list, args.allow_multiallelic_rsids,
-        seek_variants=args.seek_variants)
-    reason = native_bgen_decoder_reason(args.bgen, variants)
-    if reason is not None:
-        raise ValueError(f"--jobs needs the native BGEN decoder: {reason}")
+    snp_list = load_snps_list(args.snps) if args.snps else None
+    if args.pfile:
+        from .pgen import PgenSource, default_width
+        source_pgen = PgenSource(args.pfile, snp_list, args.allow_multiallelic_rsids)
+        bgen_samples = source_pgen.samples
+    else:
+        if not args.snps:
+            raise ValueError("--jobs needs --snps (indexed record access)")
+        variants, bgen_samples, _handle = get_variants_bgen(
+            args.bgen, args.sample, snp_list, args.allow_multiallelic_rsids,
+            seek_variants=args.seek_variants)
+        reason = native_bgen_decoder_reason(args.bgen, variants)
+        if reason is not None:
+            raise ValueError(f"--jobs needs the native BGEN decoder: {reason}")
     n_file = len(bgen_samples)
     per_job_threads = max(1, int(args.threads) // J)
-    log_mem(f"--jobs: {J} analyses share one BGEN pass "
-            f"({per_job_threads} kernel thread(s) each, {args.threads} decode threads)")
+    kind = "PGEN" if args.pfile else "BGEN"
+    log_mem(f"--jobs: {J} analyses share one {kind} pass "
+            f"({per_job_threads} kernel thread(s) each)")
 
     R = 3
     refs = [0] * R
@@ -2271,13 +2278,19 @@ def run_jobs(argv: list, args) -> None:
         union = np.flatnonzero(used)
         rowmaps = [None if np.array_equal(rows, union) else np.searchsorted(union, rows)
                    for rows in rows_by_job]
-        log_mem(f"--jobs: decoding {len(union)} of {n_file} BGEN sample rows")
+        log_mem(f"--jobs: decoding {len(union)} of {n_file} {kind} sample rows")
+        if args.batch_size is None:
+            args.batch_size = default_width(len(union))
         ring = [np.empty((len(union), args.batch_size), dtype=np.float64, order='F')
                 for _ in range(R)]
-        batches = _decode_batches_native(
-            variants.records, args.bgen, union, skipped,
-            n_threads=args.threads, batch_size=args.batch_size, get_buffer=get_buffer,
-            coalesce_gap=int(args.bgen_coalesce_gap * (1 << 20)))
+        if args.pfile:
+            batches = source_pgen.batches(union, skipped, args.batch_size, get_buffer,
+                                          normalize_chr_label)
+        else:
+            batches = _decode_batches_native(
+                variants.records, args.bgen, union, skipped,
+                n_threads=args.threads, batch_size=args.batch_size, get_buffer=get_buffer,
+                coalesce_gap=int(args.bgen_coalesce_gap * (1 << 20)))
         for batch_info, chrom, k in batches:
             slot = next_slot[0]
             with cond:
@@ -2317,8 +2330,10 @@ def _main(argv, geno_source, run_files):
     )
     
     # Required arguments
-    parser.add_argument('--bgen', required=True,
-                        help='Path to BGEN file')
+    genotype = parser.add_mutually_exclusive_group(required=True)
+    genotype.add_argument('--bgen', help='Path to BGEN file')
+    genotype.add_argument('--pfile', help='PLINK 2 prefix (.pgen, .pvar[.zst], .psam). '
+                          'Autosomal REF dosages, phenotype FID matched to PSAM IID.')
     parser.add_argument('--pheno', required=False,
                         help='Path to phenotype file (space-delimited, with FID IID and phenotype column)')
     parser.add_argument('--pheno-col', dest='pheno_col', required=False,
@@ -2352,7 +2367,7 @@ def _main(argv, geno_source, run_files):
     parser.add_argument('--min-sample-match', dest='min_sample_match',
                         type=float, default=0.01,
                         help="Refuse to run if fewer than this fraction of phenotype "
-                             "samples match the BGEN (default 0.01). Catches an "
+                             "samples match the genotype file (default 0.01). Catches an "
                              "ID-convention mismatch, which produces a near-total "
                              "failure to match and would otherwise run silently on "
                              "whatever happened to collide. A partial overlap is "
@@ -2429,7 +2444,7 @@ def _main(argv, geno_source, run_files):
                              'offsets (slower; kept for validation and for BGENs with no index).')
     parser.set_defaults(seek_variants=True)
     parser.add_argument('--jobs', dest='jobs', default=None,
-                        help='Run several complete analyses in one pass over the BGEN: a text '
+                        help='Run several complete analyses in one genotype pass: a text '
                              'file with one analysis per line, each line holding that '
                              'analysis\'s own options (e.g. --pheno-col, --keep, --covar, '
                              '--loco-preds, --out). Options on the command line (--bgen, '
@@ -2442,7 +2457,7 @@ def _main(argv, geno_source, run_files):
                         default=BGEN_DECODER_AUTO,
                         help=argparse.SUPPRESS)
     parser.add_argument('--allow-multiallelic-rsids', action='store_true',
-                        help='Allow rsIDs that map to multiple BGEN records. By default these are excluded using the .bgi index.')
+                        help='Allow IDs that map to multiple records. By default these are excluded.')
     
     # Algorithm parameters
     default_taus = ",".join([f"{t:.3f}" for t in np.linspace(0.02, 0.98, 45)])
@@ -2458,8 +2473,8 @@ def _main(argv, geno_source, run_files):
                         help=f'Number of jackknife blocks (default: {DEFAULT_N_BLOCKS}). '
                              'Must exceed the number of taus. Fewer blocks make the fixed-RIF '
                              'covariance and Stage 2 t calibration noisier and remain approximate.')
-    parser.add_argument('--batch-size', dest='batch_size', type=int, default=500,
-                        help='SNPs per batch for memory efficiency')
+    parser.add_argument('--batch-size', dest='batch_size', type=int,
+                        help='SNPs per batch (BGEN 500, PGEN up to 500 or 256 MiB per buffer)')
     parser.add_argument('--threads', type=int, default=1,
                         help='OpenMP threads for C++ kernel')
     parser.add_argument('--seed', type=int, default=42,
@@ -2524,6 +2539,13 @@ def _main(argv, geno_source, run_files):
     parser.set_defaults(pipeline=True)
     
     args = parser.parse_args(argv)
+    if args.batch_size is not None and args.batch_size < 1:
+        parser.error("--batch-size must be positive")
+    if args.pfile:
+        if args.sample or args.bgen_decoder != BGEN_DECODER_AUTO or not args.seek_variants:
+            parser.error("--sample, --bgen-decoder and --no-seek-variants are BGEN-only")
+    elif args.batch_size is None:
+        args.batch_size = 500
     if args.blood:
         if args.exact_kernel or not args.bin_kernel:
             parser.error("--blood conflicts with --exact-kernel and --no-bin-kernel")
@@ -2695,6 +2717,11 @@ def _main(argv, geno_source, run_files):
     
     if geno_source is not None:
         bgen_samples = geno_source.samples
+    elif args.pfile:
+        from .pgen import PgenSource, default_width
+        source_pgen = PgenSource(args.pfile, load_snps_list(args.snps) if args.snps else None,
+                                 args.allow_multiallelic_rsids)
+        bgen_samples = source_pgen.samples
     else:
         # Load SNP list if provided
         snp_list = None
@@ -2725,10 +2752,14 @@ def _main(argv, geno_source, run_files):
         variants = iter(variants)
 
     # Match samples
-    valid_mask, bgen_indices = match_samples(bgen_samples, sample_ids)
+    kind = "PGEN" if args.pfile else "BGEN"
+    valid_mask, bgen_indices = match_samples(bgen_samples, sample_ids, kind)
     N_matched = len(bgen_indices)
 
-    log_mem(f"Matched {N_matched}/{N} samples to BGEN")
+    log_mem(f"Matched {N_matched}/{N} samples to {kind}")
+    if args.pfile and geno_source is None and args.batch_size is None:
+        args.batch_size = default_width(N_matched)
+        log_mem(f"PGEN dosage buffer width: {args.batch_size} variants")
 
     # A partial sample match is the dangerous case, not a total one. Zero overlap
     # fails loudly downstream; a 3% overlap runs to completion on a small,
@@ -2740,12 +2771,15 @@ def _main(argv, geno_source, run_files):
     match_frac = (N_matched / N) if N else 0.0
     if sample_match_verdict(match_frac, args.min_sample_match) == "warn":
         logger.warning(
-            "Only %d of %d phenotype samples (%.1f%%) matched the BGEN. That is "
+            f"Only %d of %d phenotype samples (%.1f%%) matched the {kind}. That is "
             "legitimate when the phenotype file covers a wider cohort than this "
             "genotype release, but it is also what a partial ID-convention "
             "collision looks like. Check that the analysed subset is the one you "
             "intended.", N_matched, N, 100 * match_frac)
     if sample_match_verdict(match_frac, args.min_sample_match) == "refuse":
+        if args.pfile:
+            raise ValueError(f"Only {N_matched} of {N} phenotype samples matched the PGEN. "
+                             "Match phenotype FID to the exact PSAM IID.")
         preview = ", ".join(str(s) for s in sample_ids[:3])
         bgen_preview = ", ".join(str(s) for s in bgen_samples[:3])
         raise ValueError(
@@ -2971,14 +3005,23 @@ def _main(argv, geno_source, run_files):
                 total_snps += k
             batch_info = []
             decoded = ()
-        elif use_native_bgen:
-            # Whole batches are decoded in place into the buffer about to be
-            # submitted: no per-variant Python on the reader thread, no copy.
-            native_batches = _decode_batches_native(
-                native_records, args.bgen, bgen_indices, skip_counter,
-                n_threads=args.threads, batch_size=args.batch_size,
-                get_buffer=lambda: pipeline.batch_buffer,
-                coalesce_gap=int(args.bgen_coalesce_gap * (1 << 20)))
+        elif args.pfile or use_native_bgen:
+            # Whole batches decode directly into the pipeline buffer.
+            rowmap = None
+            if args.pfile:
+                rows = bgen_indices
+                if np.any(rows[1:] < rows[:-1]):
+                    rows = np.sort(rows)
+                    rowmap = np.searchsorted(rows, bgen_indices)
+                native_batches = source_pgen.batches(
+                    rows, skip_counter, args.batch_size, lambda: pipeline.batch_buffer,
+                    normalize_chr_label)
+            else:
+                native_batches = _decode_batches_native(
+                    native_records, args.bgen, bgen_indices, skip_counter,
+                    n_threads=args.threads, batch_size=args.batch_size,
+                    get_buffer=lambda: pipeline.batch_buffer,
+                    coalesce_gap=int(args.bgen_coalesce_gap * (1 << 20)))
             for batch_info, variant_chr, k in native_batches:
                 if loco_predictions is not None and variant_chr != active_chr:
                     _switch_chromosome(variant_chr)
@@ -2987,7 +3030,7 @@ def _main(argv, geno_source, run_files):
                     pipeline.batch_buffer[:, :k], RIF_resid_list, Q, block_ids, batch_info,
                     args, use_multi, f_tsv_list, f_cov_list, f_cov_ids_list,
                     f_cov_scale_list, all_betas_list, n_cov_elements, T,
-                    sigma0_sd_list, kernel_state, pooled_plan_list
+                    sigma0_sd_list, kernel_state, pooled_plan_list, rowmap=rowmap
                 )
                 total_compute += compute_s
                 total_write += write_s

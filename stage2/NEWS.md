@@ -1,6 +1,7 @@
 # gmoq 0.9.0.9001 (experimental)
 
 * Optional Blood dosage scan for Stage 1 with `--cov-mode pooled-only --blood`.
+* Read PLINK 2 autosomal dosages with optional pgenlib and `--pfile`.
   The default build and estimator continue to use C++. Stage 2 is unchanged.
 
 # gmoq 0.9.0

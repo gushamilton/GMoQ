@@ -20,6 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+pgen = ["pgenlib>=0.95.2"]
 pcodec = ["pcodec==1.0.3", "zstandard>=0.25,<1"]
 dev = ["pytest", "pytest-cov", "setuptools", "bgen-reader"]   # what the tests need
 

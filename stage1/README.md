@@ -145,3 +145,34 @@ jackknife covariance. For Python, pass `blood=True` to `compute_pooled_binned`
 in `gmoq.core`. Remove the option to use C++ in the same build. Use a fresh
 build directory or force a rebuild to switch build configurations. Keep the
 compiler and development build outside production environments until verified.
+
+## PLINK 2 filesets
+
+Install the optional input reader with `python -m pip install './stage1[pgen]'`
+from the repository root. Supply a prefix with .pgen, .psam and either .pvar
+or .pvar.zst. No BGEN conversion or Blood compiler is needed.
+
+```bash
+gmoq-stage1 --pfile data/chr22 --pheno pheno.txt --pheno-col bmi \
+  --covar covar.txt --out results/chr22 --threads 2 --batch-size 32 \
+  --min-sample-match 1 --cov-mode pooled-only
+```
+
+- **Identity.** Match the phenotype FID column to unique PSAM IID strings.
+  Family IDs alone are insufficient. Check the matched count. This example
+  requires every retained phenotype row to match.
+- **Allele.** Count PVAR REF copies, using stored dosages where present and
+  hard calls otherwise. The output names REF as effect allele. The reader
+  maps missing genotype calls to missing dosages. For cross-format checks,
+  align the BGEN first allele to REF and account for dosage quantisation.
+- **Variants.** Use stable PVAR IDs. Repeated IDs are excluded unless
+  `--allow-multiallelic-rsids` is supplied. Multiallelic records are skipped.
+  This reader supports diploid autosomes 1–22. Use `--snps` for a subset or
+  omit it for a full scan. Use `--jobs` for distinct sample sets sharing one
+  pass or `--pheno-cols` for a complete-case panel.
+- **Memory.** Only selected samples are decoded. With N samples and width B,
+  two float64 buffers use 16 × N × B bytes (one with `--no-pipeline`, three
+  for `--jobs` on the union of samples). Default PGEN width is at most 500
+  and targets at most 256 MiB per buffer. Sample metadata, PVAR metadata,
+  duplicate checks and model state use additional memory. Use one chromosome
+  per fileset. The optional `--blood` flag uses the same PGEN reader.
