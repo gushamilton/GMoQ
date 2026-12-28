@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from gmoq import cli, core
-from gmoq.pgen import default_width
+from gmoq.pgen import PgenSource, default_width
 
 pg = pytest.importorskip("pgenlib")
 
@@ -66,19 +66,44 @@ def test_pgen_dosages(pfile, tmp_path):
     assert len(run(pfile, "keepdup", "--allow-multiallelic-rsids")) == 8
 
 
-def test_pgen_jobs(pfile, tmp_path):
-    keep = tmp_path / "keep"
-    keep.write_text("".join(f"{i:04d}\n" for i in range(260)))
-    a = run(pfile, "first")
-    b = run(pfile, "second", "--keep", str(keep))
+@pytest.mark.parametrize("extra,legacy,expect_raw", [
+    ([], False, True),
+    (["--exact-kernel"], False, False),
+    (["--cov-mode", "full"], False, False),
+    ([], True, False),
+])
+def test_pgen_jobs(pfile, tmp_path, monkeypatch, extra, legacy, expect_raw):
+    # Compare a full sample and two disjoint subsets against independent scans.
+    # Only the last job overrides the shared kernel options.
+    options = [[]]
+    for half in range(2):
+        keep = tmp_path / f"keep{half}"
+        keep.write_text("".join(f"{i:04d}\n" for i in range(half, 321, 2)))
+        options.append(["--keep", str(keep)])
+    options[-1].extend(extra)
+    for j, opts in enumerate(options):
+        assert len(run(pfile, f"ref{j}", *opts)) == 6
+    if legacy:
+        monkeypatch.delattr(core.cpp_ext, "stage1_pooled_bin_pgen")
+    reader_modes = []
+    batches = PgenSource.batches
+
+    def track_batches(self, *args, **kwargs):
+        reader_modes.append(kwargs.get("raw_dosages", False))
+        return batches(self, *args, **kwargs)
+
+    monkeypatch.setattr(PgenSource, "batches", track_batches)
     jobs = tmp_path / "jobs"
-    jobs.write_text(f"--out {tmp_path}/j1\n--keep {keep} --out {tmp_path}/j2\n")
+    jobs.write_text("".join(f"--out {tmp_path}/j{j} {' '.join(opts)}\n"
+                            for j, opts in enumerate(options)))
     cli.main(["--pfile", str(pfile[0]), "--pheno", str(tmp_path/"ph.txt"),
               "--pheno-col", "y", "--blocks", "60", "--batch-size", "3", "--cov-mode", "pooled-only",
               "--jobs", str(jobs), "--threads", "2"])
-    for j, ref in enumerate([a,b],1):
-        with gzip.open(tmp_path / f"j{j}.stage1.tsv.gz","rt") as f:
-            assert list(csv.DictReader(f, delimiter="\t")) == ref
+    assert reader_modes == [expect_raw]
+    for path in tmp_path.glob("ref*.*.gz"):
+        actual = tmp_path / path.name.replace("ref", "j", 1)
+        with gzip.open(path) as a, gzip.open(actual) as b:
+            assert a.read() == b.read(), path.name
 
 
 def test_pgen_compressed_metadata(pfile):

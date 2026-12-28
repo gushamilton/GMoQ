@@ -48,3 +48,20 @@ def test_duplicate_check_kept_for_identical_order():
         cli.match_samples(["01", "01"], ["01", "01"])
     keep, rows = cli.match_samples(["01", "1"], ["01", "1"])
     assert keep.tolist() == [True, True] and rows.tolist() == [0, 1]
+
+
+def test_shared_sample_index_preserves_order_and_exclusions():
+    samples = ["01", "1", "a", "b"]
+    index = cli._index_genotype_samples(samples, "PGEN")
+    for ids, mask, rows in [
+        (["b", "missing", "01", "1"], [True, False, True, True], [3, 0, 1]),
+        (["missing"], [False], []),
+        (samples, [True] * 4, [0, 1, 2, 3]),
+    ]:
+        keep, indices = cli.match_samples(samples, ids, "PGEN", sample_index=index)
+        assert keep.tolist() == mask and indices.tolist() == rows
+        assert keep.dtype == np.bool_ and indices.dtype == np.int64
+    with pytest.raises(ValueError, match="Phenotype sample IDs are not unique"):
+        cli.match_samples(samples, ["b", "b"], "PGEN", sample_index=index)
+    with pytest.raises(ValueError, match="PGEN sample IDs are not unique"):
+        cli._index_genotype_samples(samples + ["01"], "PGEN")

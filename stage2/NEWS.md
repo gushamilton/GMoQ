@@ -1,3 +1,9 @@
+# gmoq 0.9.0.9002
+
+* Stage 1 shares genotype sample matching and, with `--fast-inputs`, identical numeric table reads across `--jobs` analyses.
+* Shared PGEN scans skip missing-code conversion when every job supports raw dosages.
+* The pooled kernel packs eight variants together for subsets in genotype file order.
+
 # gmoq 0.9.0.9001
 
 * Read PLINK 2 autosomal dosages with optional pgenlib and `--pfile`.
