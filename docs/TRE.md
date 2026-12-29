@@ -42,10 +42,18 @@ gmoq-stage1 \
 
 When `_stage1_cpp` is absent and `numba` is installed, `--backend auto` and `--bgen-decoder auto` select the Numba pooled path automatically for `--cov-mode pooled-only`.
 
+## 3. Compact `.gmoq` storage without `pcodec`
+
+`pcodec` is a Rust library (not C++) and is not currently on `ourfuturehealth/tre-package-access`. When `--gmoq-store` is passed without `pcodec` installed (or with `--gmoq-store-codec zlib`), Stage 1 automatically uses a pure-stdlib **`zlib-shuffle`** codec on the same `0.01` Z-score quantile-delta `int16` arrays (`chr{cc}.ztau.zlib` + `manifest.json`), which `GmoqStore` reads transparently:
+
+- **Size (45 quantiles, 10M variants, realistic correlated null Z-scores):** ~0.48 GB (`8.57 bits/val`), within **1.16×** of `pcodec` (~0.42 GB) and **~3.5× smaller** than `.stage1.tsv.gz`.
+- Decoded arrays are bit-identical to `pcodec` (including `.exc.npz` float32 overflow patching).
+
 ## Notes for Our Future Health (OFH)
 
-As of December 2026, restricted OFH workspaces allowlist `numba`, `Pgenlib`, and `pybind11` via the OFH PyPI proxy and permit plain-text `.py` scripts through Airlock review, while not yet allowlisting `gmoq`, `bgen`, `libdeflate`, or `pcodec`:
+As of December 2026, restricted OFH workspaces allowlist `numba`, `Pgenlib`, and `pybind11` via the OFH PyPI proxy and permit plain-text `.py` scripts through Airlock review, while blocking external `dx upload` directly into restricted projects and not yet allowlisting `gmoq`, `bgen`, `libdeflate`, or `pcodec`:
 
 - Prefer `--bgen-decoder numba` (or `--pfile` via `Pgenlib`) over `cbgen` / `bgen-reader` for whole-genome scans.
+- Use `--gmoq-store` (automatic `zlib-shuffle` fallback) for compact storage when `pcodec` is unavailable.
 - Always verify live BGEN compression (`zlib` vs `zstd`), bit depth, ploidy, and cold storage I/O inside an approved workspace before budgeting a full scan.
 - Stage 2 (`gmoq` R package) uses standard CRAN packages (`Rcpp`, `RcppArmadillo`, `data.table`) and runs on Stage 1 summary statistics.

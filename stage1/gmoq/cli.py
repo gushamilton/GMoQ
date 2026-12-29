@@ -2805,8 +2805,12 @@ def _main(argv, geno_source, run_files):
                              'and requires --cov-mode pooled-only.')
     parser.add_argument('--gmoq-store', dest='gmoq_store', action='store_true', default=False,
                         help='Also export a .gmoq v1.0 distributional summary-statistic store '
-                             '(<out>.gmoq/) using quantile-delta Pcodec compression at 0.01 Z '
-                             'precision (see docs/GMOQ_STANDARD_V1.md; requires gmoq[pcodec]).')
+                             '(<out>.gmoq/) using quantile-delta int16 compression at 0.01 Z '
+                             'precision (uses pcodec when installed, or stdlib zlib-shuffle).')
+    parser.add_argument('--gmoq-store-codec', dest='gmoq_store_codec',
+                        choices=['auto', 'pcodec', 'zlib'], default='auto',
+                        help='Compression codec for --gmoq-store: auto (pcodec if installed, '
+                             'else stdlib zlib-shuffle), pcodec, or zlib.')
     
     # Optional arguments
     parser.add_argument('--sample', default=None,
@@ -3043,9 +3047,11 @@ def _run_analysis(args, parser, geno_source, run_files, inputs=None):
     if args.gmoq_store:
         if args.cov_mode != COV_MODE_POOLED_ONLY:
             parser.error("--gmoq-store requires --cov-mode pooled-only for z_tau columns")
-        from .store import _require_pcodec
+        from .store import resolve_store_codec
         try:
-            _require_pcodec()
+            resolved_store_codec = resolve_store_codec(args.gmoq_store_codec)
+            if args.gmoq_store_codec == 'auto' and resolved_store_codec == 'zlib':
+                logger.info("pcodec not installed; --gmoq-store will use stdlib zlib-shuffle codec")
         except ImportError as exc:
             parser.error(str(exc))
     if geno_source is not None:
@@ -3737,6 +3743,7 @@ def _run_analysis(args, parser, geno_source, run_files, inputs=None):
                 c_grid=c_grid,
                 p_exceed=p_exceed,
                 s0_cdf=s0_corr,
+                codec=args.gmoq_store_codec,
             )
             logger.info("Wrote .gmoq v1.0 store: %s", store_dir)
     log_mem(
