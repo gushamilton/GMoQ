@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import zlib
 from typing import Iterable, Optional, Sequence
 
 import numpy as np
@@ -28,6 +29,10 @@ SPEC_VERSION = "1.0.0"
 DEFAULT_SCALE = 100.0
 DEFAULT_COMPRESSION_LEVEL = 8
 OVERFLOW_LIMIT = 32000  # int16 clamp => |Z| > 320.0 at scale=100
+STORE_CODEC_AUTO = "auto"
+STORE_CODEC_PCODEC = "pcodec"
+STORE_CODEC_ZLIB = "zlib"
+STORE_CODECS = (STORE_CODEC_AUTO, STORE_CODEC_PCODEC, STORE_CODEC_ZLIB)
 VALID_TRAIT_CLASSES = (
     "continuous",
     "censored_lod",
@@ -83,19 +88,58 @@ def format_chrom(chrom: int | str) -> str:
     return s
 
 
+def resolve_store_codec(codec: str = STORE_CODEC_AUTO) -> str:
+    """Resolve 'auto', 'pcodec', or 'zlib' into the concrete store codec name."""
+    if codec not in STORE_CODECS:
+        raise ValueError(f"Unknown .gmoq store codec {codec!r}; expected one of {STORE_CODECS}")
+    if codec == STORE_CODEC_PCODEC:
+        _require_pcodec()
+        return STORE_CODEC_PCODEC
+    if codec == STORE_CODEC_ZLIB:
+        return STORE_CODEC_ZLIB
+    try:
+        _require_pcodec()
+        return STORE_CODEC_PCODEC
+    except ImportError:
+        return STORE_CODEC_ZLIB
+
+
+def _compress_int16_zlib_shuffle(flat: np.ndarray, level: int = 6) -> bytes:
+    """Byte-shuffle int16 deltas (high bytes then low bytes) and compress with stdlib zlib."""
+    u8 = np.ascontiguousarray(flat, dtype="<i2").view(np.uint8).reshape(-1, 2)
+    shuffled = np.concatenate([u8[:, 1], u8[:, 0]]).tobytes()
+    zlevel = max(1, min(int(level), 9))
+    return zlib.compress(shuffled, level=zlevel)
+
+
+def _decompress_int16_zlib_shuffle(raw: bytes, n_elem: int) -> np.ndarray:
+    """Decompress a byte-shuffled int16 zlib payload back to int16 (n_elem,)."""
+    buf = zlib.decompress(raw)
+    if len(buf) != 2 * n_elem:
+        raise GmoqStoreError(
+            f"Decoded byte length {len(buf)} != expected {2 * n_elem} in zlib-shuffle payload"
+        )
+    raw_u8 = np.frombuffer(buf, dtype=np.uint8)
+    out_u8 = np.empty((n_elem, 2), dtype=np.uint8)
+    out_u8[:, 1] = raw_u8[:n_elem]
+    out_u8[:, 0] = raw_u8[n_elem:]
+    return out_u8.reshape(-1).view("<i2").astype(np.int16, copy=False)
+
+
 def write_ztau_pco(
     path: Path | str,
     z_tau: np.ndarray,
     *,
     scale: float = DEFAULT_SCALE,
     compression_level: int = DEFAULT_COMPRESSION_LEVEL,
+    codec: str = STORE_CODEC_PCODEC,
 ) -> dict:
-    """Write an (M, K) Z-score matrix as a quantile-delta Pcodec int16 file.
+    """Write an (M, K) Z-score matrix as a quantile-delta int16 file (Pcodec or zlib-shuffle).
 
     Returns a dictionary summarizing compression stats and whether a sparse
-    float32 overflow patch (.exc.npz) was written alongside the .pco file.
+    float32 overflow patch (.exc.npz) was written alongside the payload file.
     """
-    pcodec, standalone = _require_pcodec()
+    resolved_codec = resolve_store_codec(codec)
     z = np.asarray(z_tau, dtype=np.float32)
     if z.ndim != 2:
         raise GmoqStoreError(f"z_tau must be 2D (M, K), got shape {z.shape}")
@@ -115,10 +159,14 @@ def write_ztau_pco(
     overflow_delta = np.abs(delta_i32) > OVERFLOW_LIMIT
     delta_i16 = np.clip(delta_i32, -OVERFLOW_LIMIT, OVERFLOW_LIMIT).astype(np.int16)
 
-    # Column-major flatten so Pcodec models each quantile-delta column cleanly
+    # Column-major flatten so each quantile-delta column compresses cleanly
     flat = np.ascontiguousarray(delta_i16.T.reshape(-1), dtype=np.int16)
-    cfg = pcodec.ChunkConfig(compression_level=int(compression_level))
-    payload = bytes(standalone.simple_compress(flat, cfg))
+    if resolved_codec == STORE_CODEC_PCODEC:
+        pcodec, standalone = _require_pcodec()
+        cfg = pcodec.ChunkConfig(compression_level=int(compression_level))
+        payload = bytes(standalone.simple_compress(flat, cfg))
+    else:
+        payload = _compress_int16_zlib_shuffle(flat, level=min(int(compression_level), 9))
 
     pco_path = Path(path)
     _atomic_write_bytes(pco_path, payload)
@@ -142,6 +190,7 @@ def write_ztau_pco(
     return {
         "m_rows": m_rows,
         "k_cols": k_cols,
+        "codec": "pco-1.0" if resolved_codec == STORE_CODEC_PCODEC else "zlib-shuffle",
         "pco_bytes": len(payload),
         "bits_per_value": round(8.0 * len(payload) / max(m_rows * k_cols, 1), 3),
         "n_overflow": n_overflow,
@@ -155,18 +204,23 @@ def read_ztau_pco(
     k_cols: int,
     *,
     scale: float = DEFAULT_SCALE,
+    codec: Optional[str] = None,
 ) -> np.ndarray:
-    """Decode a quantile-delta Pcodec .ztau.pco file (+ optional .exc.npz) to float32 (M, K)."""
-    _, standalone = _require_pcodec()
+    """Decode a quantile-delta .ztau.pco or .ztau.zlib file (+ optional .exc.npz) to float32 (M, K)."""
     pco_path = Path(path)
     if not pco_path.exists():
-        raise FileNotFoundError(f"Missing .gmoq Pcodec payload: {pco_path}")
+        raise FileNotFoundError(f"Missing .gmoq payload: {pco_path}")
     raw = pco_path.read_bytes()
-    flat = standalone.simple_decompress(raw)
-    if flat.size != m_rows * k_cols:
-        raise GmoqStoreError(
-            f"Decoded element count {flat.size} != expected {m_rows} * {k_cols} in {pco_path}"
-        )
+    use_zlib = (codec == "zlib-shuffle" or codec == STORE_CODEC_ZLIB or pco_path.suffix == ".zlib")
+    if use_zlib:
+        flat = _decompress_int16_zlib_shuffle(raw, m_rows * k_cols)
+    else:
+        _, standalone = _require_pcodec()
+        flat = standalone.simple_decompress(raw)
+        if flat.size != m_rows * k_cols:
+            raise GmoqStoreError(
+                f"Decoded element count {flat.size} != expected {m_rows} * {k_cols} in {pco_path}"
+            )
     delta = flat.reshape(k_cols, m_rows).T
     z = np.cumsum(delta, axis=1, dtype=np.int32).astype(np.float32) / float(scale)
     exc_path = pco_path.with_suffix(".exc.npz")
@@ -247,6 +301,7 @@ class GmoqStore:
         self.p_exceed = np.asarray(self.manifest["p_exceed"], dtype=np.float64)
         self.S0_cdf = np.asarray(self.manifest["S0_cdf"], dtype=np.float64)
         self.scale = float(self.manifest.get("encoding", {}).get("scale", DEFAULT_SCALE))
+        self.codec = str(self.manifest.get("encoding", {}).get("codec", "pco-1.0"))
         self.m_by_chr = {format_chrom(k): int(v) for k, v in self.manifest.get("m_by_chr", {}).items()}
 
     def chromosomes(self) -> list[str]:
@@ -256,8 +311,9 @@ class GmoqStore:
         cc = format_chrom(chrom)
         if cc not in self.m_by_chr:
             raise GmoqStoreError(f"Chromosome {cc} not present in manifest m_by_chr")
-        pco_path = self.root / f"chr{cc}.ztau.pco"
-        return read_ztau_pco(pco_path, self.m_by_chr[cc], self.K, scale=self.scale)
+        ext = ".ztau.zlib" if self.codec == "zlib-shuffle" else ".ztau.pco"
+        pco_path = self.root / f"chr{cc}{ext}"
+        return read_ztau_pco(pco_path, self.m_by_chr[cc], self.K, scale=self.scale, codec=self.codec)
 
     def loco_pc_weights(self, chrom: int | str, r: int = 2) -> np.ndarray:
         """Compute exact LOCO whitened genetic PCA projection weights (K, r) for chrom."""
@@ -367,8 +423,10 @@ def convert_stage1_to_gmoq(
     spine_id: str = "custom",
     scale: float = DEFAULT_SCALE,
     compression_level: int = DEFAULT_COMPRESSION_LEVEL,
+    codec: str = STORE_CODEC_AUTO,
 ) -> Path:
     """Convert a Stage 1 .stage1.tsv.gz or .stage1.pco table into a .gmoq v1.0 bundle."""
+    resolved_codec = resolve_store_codec(codec)
     src = Path(stage1_path)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -424,14 +482,17 @@ def convert_stage1_to_gmoq(
     m_by_chr: dict[str, int] = {}
     c_trim_chr: dict[str, dict] = {}
     any_overflow = False
+    ext = ".ztau.pco" if resolved_codec == STORE_CODEC_PCODEC else ".ztau.zlib"
+    manifest_codec = "pco-1.0" if resolved_codec == STORE_CODEC_PCODEC else "zlib-shuffle"
     for cc in sorted(by_chr_z.keys()):
         z_arr = np.asarray(by_chr_z[cc], dtype=np.float32)
         bp_arr = np.asarray(by_chr_bp[cc], dtype=np.int64)
         stats = write_ztau_pco(
-            out / f"chr{cc}.ztau.pco",
+            out / f"chr{cc}{ext}",
             z_arr,
             scale=scale,
             compression_level=compression_level,
+            codec=resolved_codec,
         )
         any_overflow = any_overflow or stats["has_overflow"]
         m_by_chr[cc] = stats["m_rows"]
@@ -452,7 +513,7 @@ def convert_stage1_to_gmoq(
         "S0_cdf": np.asarray(s0_cdf, dtype=np.float64).tolist(),
         "m_by_chr": m_by_chr,
         "encoding": {
-            "codec": "pco-1.0",
+            "codec": manifest_codec,
             "compression_level": int(compression_level),
             "dtype": "int16",
             "scale": float(scale),

@@ -301,3 +301,47 @@ def test_cli_pooled_numba_matches_cpp(tmp_path):
                 [float(x) for x in p1[5:]], [float(x) for x in p2[5:]],
                 rtol=1e-6, atol=1e-6, equal_nan=True,
             )
+
+
+def test_gmoq_store_zlib_shuffle_roundtrip_and_parity(tmp_path):
+    from gmoq.store import open_store, read_ztau_pco, write_manifest, write_ztau_pco
+
+    rng = np.random.default_rng(1234)
+    M, K = 500, 15
+    Z = rng.normal(0.0, 2.0, size=(M, K)).astype(np.float32)
+    Z[0, 3] = 350.25  # force overflow patch (.exc.npz)
+
+    z_path = tmp_path / "chr22.ztau.zlib"
+    stats_z = write_ztau_pco(z_path, Z, codec="zlib")
+    assert stats_z["codec"] == "zlib-shuffle"
+    assert stats_z["has_overflow"] is True
+    dec_z = read_ztau_pco(z_path, M, K, codec="zlib")
+    np.testing.assert_allclose(dec_z, Z, atol=0.006)
+    assert dec_z[0, 3] == np.float32(350.25)
+
+    # Verify GmoqStore reads zlib-shuffle transparently
+    taus = np.linspace(0.1, 0.9, K)
+    write_manifest(tmp_path, {
+        "spec_version": "1.0.0",
+        "trait_id": "test_trait",
+        "trait_class": "continuous",
+        "sign_convention": "value_increasing",
+        "n_total": 10000,
+        "K": K,
+        "c_grid": taus.tolist(),
+        "p_exceed": (1.0 - taus).tolist(),
+        "S0_cdf": np.eye(K).tolist(),
+        "m_by_chr": {"22": M},
+        "encoding": {"codec": "zlib-shuffle", "scale": 100.0},
+    })
+    store = open_store(tmp_path)
+    np.testing.assert_array_equal(store.read_chr("22"), dec_z)
+
+    # If pcodec is installed, verify bit-identical decoded output
+    try:
+        p_path = tmp_path / "chr22.ztau.pco"
+        write_ztau_pco(p_path, Z, codec="pcodec")
+        dec_p = read_ztau_pco(p_path, M, K, codec="pcodec")
+        np.testing.assert_array_equal(dec_z, dec_p)
+    except ImportError:
+        pass
