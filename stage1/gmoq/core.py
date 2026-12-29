@@ -55,10 +55,57 @@ try:
     HAVE_CPP = True
     logger.info("C++ extension loaded successfully")
 except ImportError as e:
+    cpp_ext = None
     HAVE_CPP = False
     CPP_IMPORT_ERROR = str(e)
-    logger.warning("C++ extension could not be loaded (%s); Stage 1 will fail unless NumPy "
-                   "fallback is explicitly enabled.", e)
+    logger.warning("C++ extension could not be loaded (%s); Stage 1 will fail unless Numba "
+                   "(for --cov-mode pooled-only) or NumPy fallback is enabled.", e)
+
+COMPUTE_BACKEND_AUTO = "auto"
+COMPUTE_BACKEND_CPP = "cpp"
+COMPUTE_BACKEND_NUMBA = "numba"
+COMPUTE_BACKENDS = (COMPUTE_BACKEND_AUTO, COMPUTE_BACKEND_CPP, COMPUTE_BACKEND_NUMBA)
+COMPUTE_BACKEND = COMPUTE_BACKEND_AUTO
+
+
+def set_compute_backend(backend: str) -> None:
+    """Select the Stage 1 compute backend ('auto', 'cpp', or 'numba')."""
+    global COMPUTE_BACKEND
+    if backend not in COMPUTE_BACKENDS:
+        raise ValueError(f"Unknown compute backend {backend!r}; expected one of {COMPUTE_BACKENDS}")
+    if backend == COMPUTE_BACKEND_NUMBA:
+        from .numba_backend import require_numba
+        require_numba("Stage 1 --backend numba")
+    COMPUTE_BACKEND = backend
+
+
+def get_compute_backend() -> str:
+    """Return the active Stage 1 compute backend setting."""
+    return COMPUTE_BACKEND
+
+
+def use_numba_pooled_backend() -> bool:
+    """Return True when pooled bin-prefix kernels should dispatch to Numba."""
+    if COMPUTE_BACKEND == COMPUTE_BACKEND_NUMBA:
+        return True
+    if COMPUTE_BACKEND == COMPUTE_BACKEND_AUTO and not HAVE_CPP:
+        from .numba_backend import HAVE_NUMBA
+        return HAVE_NUMBA
+    return False
+
+
+def supports_pooled_many() -> bool:
+    """Return True when the active pooled backend supports shared multi-trait projection."""
+    if use_numba_pooled_backend():
+        return True
+    return bool(HAVE_CPP and hasattr(cpp_ext, "stage1_pooled_bin_many"))
+
+
+def supports_pooled_pgen_raw() -> bool:
+    """Return True when the active pooled backend accepts raw pgenlib (-9) buffers."""
+    if use_numba_pooled_backend():
+        return True
+    return bool(HAVE_CPP and hasattr(cpp_ext, "stage1_pooled_bin_pgen"))
 
 
 def set_numpy_fallback_allowed(allow: bool):
@@ -576,12 +623,6 @@ def make_pooled_bin_plan(Y: np.ndarray, taus: np.ndarray, Q: np.ndarray,
                          n_threads: int = 1, *, share=None):
     """Build an O(N) bin-prefix plan for pooled Stage 1 without allocating RIF."""
     check_orthonormal_basis(Q, context="make_pooled_bin_plan")
-    require_cpp_extension("Pooled bin-prefix computation")
-    if not HAVE_CPP or not hasattr(cpp_ext, 'PooledBinPlan'):
-        raise RuntimeError(
-            "The C++ extension does not export PooledBinPlan; "
-            "rebuild the extension (python setup.py build_ext --inplace)."
-        )
     Y_c = np.ascontiguousarray(Y, dtype=np.float64)
     taus_c = np.ascontiguousarray(taus, dtype=np.float64)
     if q_tau is None or fhat is None:
@@ -591,12 +632,31 @@ def make_pooled_bin_plan(Y: np.ndarray, taus: np.ndarray, Q: np.ndarray,
     q_c = np.ascontiguousarray(q_tau, dtype=np.float64)
     f_c = np.ascontiguousarray(fhat, dtype=np.float64)
     Q_c = np.ascontiguousarray(Q, dtype=np.float64)
+
+    if use_numba_pooled_backend() or (
+        share is not None and share.__class__.__name__ == "NumbaPooledBinPlan"
+    ):
+        from .numba_backend import NumbaPooledBinPlan
+        return NumbaPooledBinPlan(Y_c, taus_c, q_c, f_c, Q_c, int(n_threads), share=share)
+
+    require_cpp_extension("Pooled bin-prefix computation")
+    if not HAVE_CPP or not hasattr(cpp_ext, 'PooledBinPlan'):
+        raise RuntimeError(
+            "The C++ extension does not export PooledBinPlan; "
+            "rebuild the extension (python setup.py build_ext --inplace)."
+        )
     args = (Y_c, taus_c, q_c, f_c, Q_c, int(n_threads))
     return cpp_ext.PooledBinPlan(*args) if share is None else cpp_ext.PooledBinPlan(*args, share)
 
 
 def _compute_pooled_many(G, plans, n_threads, rowmap, pgen_raw):
     # One projection per batch for traits sharing a matched sample and basis.
+    if plans and plans[0].__class__.__name__ == "NumbaPooledBinPlan":
+        from .numba_backend import compute_pooled_binned_many_numba
+        return compute_pooled_binned_many_numba(
+            G, plans, min_mac=5.0, min_var=1e-8,
+            n_threads=int(n_threads), rowmap=rowmap, pgen_raw=pgen_raw,
+        )
     return cpp_ext.stage1_pooled_bin_many(
         np.asfortranarray(G, dtype=np.float64), tuple(plans), 5.0, 1e-8,
         int(n_threads), rowmap, pgen_raw
@@ -613,6 +673,12 @@ def compute_pooled_binned(G: np.ndarray, plan,
     ``rowmap`` (optional) gives, for each of the plan's samples, its row in ``G``,
     so a ``G`` decoded for a superset of samples is read in place, without a copy.
     """
+    if plan.__class__.__name__ == "NumbaPooledBinPlan":
+        from .numba_backend import compute_pooled_binned_numba
+        return compute_pooled_binned_numba(
+            G, plan, min_mac=min_mac, min_var=min_var,
+            n_threads=int(n_threads), rowmap=rowmap, pgen_raw=pgen_raw,
+        )
     require_cpp_extension("Pooled bin-prefix computation")
     if not HAVE_CPP or not hasattr(cpp_ext, 'stage1_pooled_bin_fast'):
         raise RuntimeError(
