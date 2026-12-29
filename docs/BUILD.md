@@ -38,7 +38,8 @@ example `GMOQ_STAGE1_ARCH="-march=native" pip install ./stage1`.
 
 **If `HAVE_CPP` is False,** the import error is printed when Stage 1 starts. Reinstall with
 `pip install ./stage1`. After changing `stage1/src/`, reinstall too: a stale extension fails with
-missing-symbol errors.
+missing-symbol errors. For restricted environments without a C++ compiler, see
+[docs/TRE.md](TRE.md) for the optional `--backend numba` pooled-only path.
 
 The command `gmoq-stage1` and `python -m gmoq.cli` are equivalent.
 

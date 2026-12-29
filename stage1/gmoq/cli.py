@@ -1077,11 +1077,43 @@ class FullBgenIndex:
             con.close()
 
 
+def _read_bgen_samples_pure_python(bgen_path: str, sample_path: Optional[str]) -> List[str]:
+    """Read BGEN sample IDs without requiring the optional ``bgen`` package."""
+    if sample_path:
+        samples: List[str] = []
+        with open(sample_path, "r", encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh):
+                if lineno < 2:
+                    continue
+                stripped = line.strip()
+                if stripped:
+                    samples.append(stripped.split()[0])
+        return samples
+    with open(bgen_path, "rb") as fh:
+        head = fh.read(24)
+        if len(head) < 24:
+            raise ValueError(f"BGEN header is truncated: {bgen_path}")
+        header_len = struct.unpack_from("<I", head, 4)[0]
+        n_samples = struct.unpack_from("<I", head, 12)[0]
+        fh.seek(4 + header_len - 4)
+        flags = struct.unpack("<I", fh.read(4))[0]
+        has_sample_ids = bool((flags >> 31) & 1)
+        if not has_sample_ids:
+            return [f"sample_{i}" for i in range(n_samples)]
+        fh.seek(4 + header_len)
+        _sb_len, sb_n = struct.unpack("<II", fh.read(8))
+        samples = []
+        for _ in range(sb_n):
+            slen = struct.unpack("<H", fh.read(2))[0]
+            samples.append(fh.read(slen).decode("utf-8", errors="replace"))
+        return samples
+
+
 def get_variants_bgen(bgen_path: str, sample_path: Optional[str],
                       snp_list: Optional[List[str]], allow_multiallelic_rsids: bool = False,
                       seek_variants: bool = True, whole_native: bool = False):
     """
-    Get variants from BGEN file using the bgen package.
+    Get variants from BGEN file using the bgen package (or pure Python when indexed).
     
     Uses delay_parsing=True for efficient streaming and pre-filters SNPs
     using the BGEN index to avoid scanning variants not in the file.
@@ -1092,8 +1124,35 @@ def get_variants_bgen(bgen_path: str, sample_path: Optional[str],
     samples : list of sample IDs
     bfile_handle : BgenReader handle (keep alive during iteration)
     """
-    from bgen import BgenReader
-    
+    try:
+        from bgen import BgenReader
+    except ImportError:
+        BgenReader = None
+
+    bgi_path = f"{bgen_path}.bgi"
+    if BgenReader is None:
+        if not seek_variants or not os.path.exists(bgi_path):
+            raise ImportError(
+                "The 'bgen' package is not installed; indexed (.bgi) access with "
+                "--bgen-decoder native|numba is required to read BGEN without 'bgen'."
+            )
+        samples = _read_bgen_samples_pure_python(bgen_path, sample_path)
+        if whole_native and snp_list is None:
+            return FullBgenIndex(bgen_path, allow_multiallelic_rsids), samples, None
+        if snp_list is not None and not snp_list:
+            raise ValueError("Empty SNP selection")
+        if snp_list:
+            snp_set = set(snp_list)
+            records = query_bgi_records_for_rsids(bgen_path, snp_set)
+            record_counts = Counter(rec[3] for rec in records)
+            valid_snps = set(record_counts)
+            if not allow_multiallelic_rsids:
+                excluded_rsids = {rsid for rsid, count in record_counts.items() if count > 1}
+                valid_snps = valid_snps - excluded_rsids
+            records = [rec for rec in records if rec[3] in valid_snps]
+            return SeekingVariantGenerator(None, records, valid_snps), samples, None
+        return FullBgenIndex(bgen_path, allow_multiallelic_rsids), samples, None
+
     log_mem("Using bgen package with delay_parsing...")
     bfile = BgenReader(bgen_path, sample_path=sample_path or '', delay_parsing=True)
     
@@ -1733,8 +1792,9 @@ def _publish_pcodec_outputs(staging_dir: Path, out_dir: Path) -> None:
 
 BGEN_DECODER_AUTO = "auto"
 BGEN_DECODER_NATIVE = "native"
+BGEN_DECODER_NUMBA = "numba"
 BGEN_DECODER_BGEN = "bgen"
-BGEN_DECODERS = (BGEN_DECODER_AUTO, BGEN_DECODER_NATIVE, BGEN_DECODER_BGEN)
+BGEN_DECODERS = (BGEN_DECODER_AUTO, BGEN_DECODER_NATIVE, BGEN_DECODER_NUMBA, BGEN_DECODER_BGEN)
 
 
 def bgen_header_info(bgen_path: str) -> tuple[int, int, int]:
@@ -1774,6 +1834,23 @@ def bgi_record_sizes(bgen_path: str, offsets: List[int]) -> dict:
     if missing:
         raise ValueError(f"{len(missing)} BGEN records have no size in the .bgi index")
     return sizes
+
+
+def numba_bgen_decoder_reason(bgen_path: str, variants) -> Optional[str]:
+    """Why the pure-Python + Numba BGEN decoder cannot be used, or None if it can."""
+    from .numba_backend import HAVE_NUMBA, HAVE_ZSTANDARD
+    if not HAVE_NUMBA:
+        return "the optional 'numba' package is not installed"
+    if not isinstance(variants, (SeekingVariantGenerator, FullBgenIndex)):
+        return "it needs indexed (.bgi) access"
+    _, compression, layout = bgen_header_info(bgen_path)
+    if layout != 2:
+        return f"BGEN layout {layout} (only layout 2 is decoded)"
+    if compression == 2 and not HAVE_ZSTANDARD:
+        return "zstd compression requires the optional 'zstandard' package"
+    if compression not in (0, 1, 2):
+        return f"unsupported compression code {compression}"
+    return None
 
 
 def native_bgen_decoder_reason(bgen_path: str, variants) -> Optional[str]:
@@ -1907,7 +1984,8 @@ def _coalesced_record_reader(fd, offsets, sizes, max_gap: int, max_window: int,
 
 def _decode_batches_native(records, bgen_path, bgen_indices, skipped: _SkipCount,
                            n_threads: int, batch_size: int, get_buffer,
-                           coalesce_gap: int = 1 << 20, max_window: int = 32 << 20):
+                           coalesce_gap: int = 1 << 20, max_window: int = 32 << 20,
+                           use_numba: bool = False):
     """Decode whole batches straight into the pipeline's genotype buffer.
 
     Yields ``(batch_info, chrom_label, k)`` with the batch's dosages already in
@@ -1922,13 +2000,14 @@ def _decode_batches_native(records, bgen_path, bgen_indices, skipped: _SkipCount
               coalesce_gap, max_window)
     if isinstance(records, FullBgenIndex):
         for window, sizes in records.windows():
-            yield from _decode_native_window(window, *params, sizes=sizes)
+            yield from _decode_native_window(window, *params, sizes=sizes, use_numba=use_numba)
     else:
-        yield from _decode_native_window(records, *params)
+        yield from _decode_native_window(records, *params, use_numba=use_numba)
 
 
 def _decode_native_window(records, bgen_path, bgen_indices, skipped, n_threads, batch_size,
-                          get_buffer, coalesce_gap, max_window, *, sizes=None):
+                          get_buffer, coalesce_gap, max_window, *, sizes=None,
+                          use_numba: bool = False):
     n_samples, compression, _ = bgen_header_info(bgen_path)
     sample_idx = np.ascontiguousarray(bgen_indices, dtype=np.int64)
     offsets = [int(rec[0]) for rec in records]
@@ -1957,8 +2036,13 @@ def _decode_native_window(records, bgen_path, bgen_indices, skipped, n_threads, 
             raw = [next(reader) for _ in range(stop - start)]
             chunk = offsets[start:stop]
             out = get_buffer()
-            meta = _core.cpp_ext.bgen_decode_block(raw, sample_idx, out, compression,
-                                                   n_samples, int(n_threads))
+            if use_numba:
+                from .numba_backend import bgen_decode_block_numba
+                meta = bgen_decode_block_numba(raw, sample_idx, out, compression,
+                                               n_samples, int(n_threads))
+            else:
+                meta = _core.cpp_ext.bgen_decode_block(raw, sample_idx, out, compression,
+                                                       n_samples, int(n_threads))
             keep, batch_info = [], []
             for j, (status, rsid, chrom, pos, a0, a1, err) in enumerate(meta):
                 if status == _NATIVE_STATUS_NON_BIALLELIC:
@@ -2148,7 +2232,7 @@ def _process_batch(G_view, RIF_resid_list, Q, block_ids, batch_info, args, use_m
         # kernel returns the two things the pooled analysis needs.
         t_compute = time.perf_counter()
         if (pooled_plan_list is not None and len(pooled_plan_list) > 1
-                and hasattr(_core.cpp_ext, "stage1_pooled_bin_many")):
+                and _core.supports_pooled_many()):
             pooled_list = _core._compute_pooled_many(
                 G_view, pooled_plan_list, args.threads, rowmap, pgen_raw
             )
@@ -2358,7 +2442,7 @@ def compute_chr_pooled_plans(pheno_cols: list[str], y_values_full: dict[str, np.
         q_tau, fhat = compute_rif_nuisance(y, taus, density_method=density_method)
         plan = make_pooled_bin_plan(
             y, taus, Q_chr, q_tau=q_tau, fhat=fhat, n_threads=n_threads,
-            share=(plan_list[0] if plan_list and hasattr(_core.cpp_ext, "stage1_pooled_bin_many")
+            share=(plan_list[0] if plan_list and _core.supports_pooled_many()
                    else None),
         )
         log_mem(f"Pooled bin plan for {col}: {time.perf_counter() - t_plan:.2f}s")
@@ -2429,19 +2513,32 @@ def _run_shared(args, job_lines, execute):
     J = len(job_lines)
     mode = "--per-trait-samples" if args.per_trait_samples else "--jobs"
     snp_list = load_snps_list(args.snps) if args.snps else None
+    use_numba_bgen = False
     if args.pfile:
         from .pgen import PgenSource
         source_pgen = PgenSource(args.pfile, snp_list, args.allow_multiallelic_rsids)
         bgen_samples = source_pgen.samples
     else:
-        if not args.snps and args.bgen_decoder != BGEN_DECODER_NATIVE:
-            raise ValueError("--jobs needs --snps or an explicit --bgen-decoder native")
+        explicit_indexed = args.bgen_decoder in (BGEN_DECODER_NATIVE, BGEN_DECODER_NUMBA)
+        if not args.snps and not explicit_indexed:
+            raise ValueError("--jobs needs --snps or an explicit --bgen-decoder native|numba")
         variants, bgen_samples, _handle = get_variants_bgen(
             args.bgen, args.sample, snp_list, args.allow_multiallelic_rsids,
-            seek_variants=args.seek_variants, whole_native=args.bgen_decoder == BGEN_DECODER_NATIVE)
-        reason = native_bgen_decoder_reason(args.bgen, variants)
-        if reason is not None:
-            raise ValueError(f"{mode} needs the native BGEN decoder: {reason}")
+            seek_variants=args.seek_variants, whole_native=explicit_indexed)
+        if args.bgen_decoder == BGEN_DECODER_NUMBA:
+            reason = numba_bgen_decoder_reason(args.bgen, variants)
+            if reason is not None:
+                raise ValueError(f"{mode} needs the numba BGEN decoder: {reason}")
+            use_numba_bgen = True
+        else:
+            reason = native_bgen_decoder_reason(args.bgen, variants)
+            if reason is not None and args.bgen_decoder == BGEN_DECODER_AUTO and not _core.HAVE_CPP:
+                numba_reason = numba_bgen_decoder_reason(args.bgen, variants)
+                if numba_reason is None:
+                    use_numba_bgen = True
+                    reason = None
+            if reason is not None:
+                raise ValueError(f"{mode} needs the native BGEN decoder: {reason}")
     n_file = len(bgen_samples)
     per_job_threads = max(1, int(args.threads) // J)
     kind = "PGEN" if args.pfile else "BGEN"
@@ -2567,7 +2664,8 @@ def _run_shared(args, job_lines, execute):
                 variants if isinstance(variants, FullBgenIndex) else variants.records,
                 args.bgen, union, skipped,
                 n_threads=args.threads, batch_size=args.batch_size, get_buffer=get_buffer,
-                coalesce_gap=int(args.bgen_coalesce_gap * (1 << 20)))
+                coalesce_gap=int(args.bgen_coalesce_gap * (1 << 20)),
+                use_numba=use_numba_bgen)
         for batch_info, chrom, k in batches:
             slot = next_slot[0]
             with cond:
@@ -2644,7 +2742,7 @@ def _run_trait_samples(args, parser):
     if args.cov_mode != COV_MODE_POOLED_ONLY or args.loco_preds:
         parser.error("--per-trait-samples requires --cov-mode pooled-only without LOCO")
     if args.bgen and (not args.seek_variants or args.bgen_decoder == BGEN_DECODER_BGEN or
-                      (not args.snps and args.bgen_decoder != BGEN_DECODER_NATIVE)):
+                      (not args.snps and args.bgen_decoder not in (BGEN_DECODER_NATIVE, BGEN_DECODER_NUMBA))):
         parser.error("--per-trait-samples needs indexed native BGEN or --pfile")
     columns = [c.strip() for c in args.pheno_cols.split(',')]
     if (not all(columns) or {'FID', 'IID'}.intersection(columns)
@@ -2814,8 +2912,13 @@ def _main(argv, geno_source, run_files):
                         help=argparse.SUPPRESS)
     parser.add_argument('--bgen-decoder', dest='bgen_decoder', choices=list(BGEN_DECODERS),
                         default=BGEN_DECODER_AUTO,
-                        help="Use native with a matching .bgi for a whole-file layout 2 scan. "
-                             "Auto uses the original whole-file reader without --snps.")
+                        help="BGEN record decoder: native (C++ with .bgi), numba (pure-Python + "
+                             "Numba with .bgi, no C++ or bgen package), bgen (bgen package), or auto.")
+    parser.add_argument('--backend', dest='backend', choices=list(_core.COMPUTE_BACKENDS),
+                        default=_core.COMPUTE_BACKEND_AUTO,
+                        help="Stage 1 compute backend: auto (default: C++ when compiled, or Numba "
+                             "for --cov-mode pooled-only), cpp, or numba (pure-Python + Numba "
+                             "pooled-only kernel).")
     parser.add_argument('--allow-multiallelic-rsids', action='store_true',
                         help='Allow IDs that map to multiple records. By default these are excluded.')
     
@@ -2904,7 +3007,7 @@ def _main(argv, geno_source, run_files):
     if args.pfile:
         if args.sample or args.bgen_decoder != BGEN_DECODER_AUTO or not args.seek_variants:
             parser.error("--sample, --bgen-decoder and --no-seek-variants are BGEN-only")
-    elif args.batch_size is None and args.bgen_decoder != BGEN_DECODER_NATIVE:
+    elif args.batch_size is None and args.bgen_decoder not in (BGEN_DECODER_NATIVE, BGEN_DECODER_NUMBA):
         args.batch_size = 500
     if not args.jobs:
         missing = [o for o, v in (("--pheno", args.pheno), ("--out", args.out)) if not v]
@@ -2950,8 +3053,18 @@ def _run_analysis(args, parser, geno_source, run_files, inputs=None):
         # the shared buffer can be released as soon as this job has read it.
         args.pipeline = False
     set_numpy_fallback_allowed(args.allow_numpy_fallback)
-    require_cpp_extension("gmoq-stage1 CLI")
-    warn_if_no_openmp(args.threads)
+    if args.backend == _core.COMPUTE_BACKEND_NUMBA:
+        if args.cov_mode != COV_MODE_POOLED_ONLY or args.exact_kernel:
+            parser.error("--backend numba requires --cov-mode pooled-only (without --exact-kernel)")
+    try:
+        _core.set_compute_backend(args.backend)
+    except ImportError as exc:
+        parser.error(str(exc))
+    if not (_core.use_numba_pooled_backend()
+            and args.cov_mode == COV_MODE_POOLED_ONLY
+            and not args.exact_kernel):
+        require_cpp_extension("gmoq-stage1 CLI")
+        warn_if_no_openmp(args.threads)
 
     if not args.pheno_col and not args.pheno_cols:
         parser.error("Provide --pheno-col or --pheno-cols")
@@ -3099,21 +3212,43 @@ def _run_analysis(args, parser, geno_source, run_files, inputs=None):
             log_mem(f"Loaded {len(snp_list)} SNPs from {args.snps}")
 
         # Open BGEN and get variants
+        explicit_indexed = args.bgen_decoder in (BGEN_DECODER_NATIVE, BGEN_DECODER_NUMBA)
         variants, bgen_samples, bfile_handle = get_variants_bgen(
             args.bgen, args.sample, snp_list, args.allow_multiallelic_rsids,
-            seek_variants=args.seek_variants, whole_native=args.bgen_decoder == BGEN_DECODER_NATIVE
+            seek_variants=args.seek_variants, whole_native=explicit_indexed
         )
 
         # bgen does not expose bit depth on its Python variant object.  It is a per-record
         # field, so each selected variant gets a bounded preamble probe; production 8-bit
         # records still use the native vectorised dosage path after that small check.
         native_reason = None
-        if args.bgen_decoder != BGEN_DECODER_BGEN:
+        use_numba_bgen = False
+        if args.bgen_decoder == BGEN_DECODER_NUMBA:
+            numba_reason = numba_bgen_decoder_reason(args.bgen, variants)
+            if numba_reason is not None:
+                raise ValueError(f"--bgen-decoder numba is unavailable: {numba_reason}")
+            use_native_bgen = True
+            use_numba_bgen = True
+        elif args.bgen_decoder == BGEN_DECODER_BGEN:
+            use_native_bgen = False
+        else:
             native_reason = native_bgen_decoder_reason(args.bgen, variants)
             if native_reason is not None and args.bgen_decoder == BGEN_DECODER_NATIVE:
                 raise ValueError(f"--bgen-decoder native is unavailable: {native_reason}")
-        use_native_bgen = args.bgen_decoder != BGEN_DECODER_BGEN and native_reason is None
-        if use_native_bgen:
+            if native_reason is None:
+                use_native_bgen = True
+            elif args.bgen_decoder == BGEN_DECODER_AUTO and not _core.HAVE_CPP:
+                numba_reason = numba_bgen_decoder_reason(args.bgen, variants)
+                if numba_reason is None:
+                    use_native_bgen = True
+                    use_numba_bgen = True
+                else:
+                    use_native_bgen = False
+            else:
+                use_native_bgen = False
+        if use_native_bgen and use_numba_bgen:
+            log_mem("Decoding BGEN records with the Numba decoder (zlib + exact float64 dosages)")
+        elif use_native_bgen:
             log_mem("Decoding BGEN records natively (parallel zlib + exact float64 dosages)")
         elif args.bgen_decoder == BGEN_DECODER_AUTO:
             log_mem(f"Decoding BGEN records with the bgen package: {native_reason}")
@@ -3375,7 +3510,7 @@ def _run_analysis(args, parser, geno_source, run_files, inputs=None):
         idx_in_batch = 0
 
         accepts_raw_pgen = bool(args.pfile and use_pooled_bin
-                                and hasattr(_core.cpp_ext, "stage1_pooled_bin_pgen"))
+                                and _core.supports_pooled_pgen_raw())
         if geno_source is not None:
             batches = geno_source.batches_for(bgen_indices, accepts_raw_pgen)
             for batch_info, variant_chr, G_all, k, rowmap, pgen_raw, release in batches:
@@ -3414,7 +3549,8 @@ def _run_analysis(args, parser, geno_source, run_files, inputs=None):
                     native_records, args.bgen, bgen_indices, skip_counter,
                     n_threads=args.threads, batch_size=args.batch_size,
                     get_buffer=lambda: pipeline.batch_buffer,
-                    coalesce_gap=int(args.bgen_coalesce_gap * (1 << 20)))
+                    coalesce_gap=int(args.bgen_coalesce_gap * (1 << 20)),
+                    use_numba=use_numba_bgen)
             for batch_info, variant_chr, k in native_batches:
                 if loco_predictions is not None and variant_chr != active_chr:
                     _switch_chromosome(variant_chr)
